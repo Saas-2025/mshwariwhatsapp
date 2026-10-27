@@ -53,7 +53,10 @@ const SessionDetail: React.FC<{ socket: any }> = ({ socket }) => {
   const [settings, setSettings] = useState<{ autoReplyEnabled: boolean; saveConversations: boolean; supervisorPhone: string }>({ autoReplyEnabled: true, saveConversations: true, supervisorPhone: '' });
   const [supPhoneSaved, setSupPhoneSaved] = useState(false);
   const [aiKey, setAiKey] = useState('');
-  const me = JSON.parse(localStorage.getItem('user') || '{}');
+  // Permanent account API key (ak_...) for external integrations — unlike the login token it never expires
+  const [accountKey, setAccountKey] = useState('');
+  const [accountKeyLoaded, setAccountKeyLoaded] = useState(false);
+  const me =JSON.parse(localStorage.getItem('user') || '{}');
   const canSaveConv = me.role === 'admin' || (me.permissions || []).includes('save_conversations');
 
   useEffect(() => {
@@ -117,6 +120,14 @@ const SessionDetail: React.FC<{ socket: any }> = ({ socket }) => {
     fetch(`${apiBase()}/api/sessions/${sessionId}/ai-key`, { headers: authHeaders() })
       .then(r => (r.ok ? r.json() : null)).then(d => d && setAiKey(d.apiKey)).catch(() => { });
   }, [activeTab, aiKey, sessionId]);
+
+  // Lazily fetch the account API key when the API tab is opened
+  useEffect(() => {
+    if (activeTab !== 'api' || accountKeyLoaded) return;
+    fetch(`${apiBase()}/api/account/api-key`, { headers: authHeaders() })
+      .then(r => (r.ok ? r.json() : null)).then(d => d && setAccountKey(d.apiKey || ''))
+      .catch(() => { }).finally(() => setAccountKeyLoaded(true));
+  }, [activeTab, accountKeyLoaded]);
 
   const regenAiKey = async () => {
     if (!confirm('توليد مفتاح جديد سيوقف المفتاح القديم في أي موقع يستخدمه. متابعة؟')) return;
@@ -339,11 +350,18 @@ const SessionDetail: React.FC<{ socket: any }> = ({ socket }) => {
                 </div>
               </div>
               <div className="bg-slate-50 p-4 rounded-xl border border-slate-200">
-                <label className="block text-xs font-bold text-slate-500 uppercase mb-2">Authorization Token (Bearer)</label>
-                <div className="flex items-center gap-2">
-                  <code className="flex-1 bg-white p-3 rounded-lg border border-slate-200 font-mono text-sm text-slate-700 break-all line-clamp-2">{localStorage.getItem('token') || 'Token not found'}</code>
-                  <button onClick={() => copy(localStorage.getItem('token') || '', 'token')} className="p-3 bg-white border border-slate-200 rounded-lg text-slate-500 hover:text-emerald-500 hover:border-emerald-500 shrink-0">{tokenCopied ? <Check size={18} /> : <Copy size={18} />}</button>
-                </div>
+                <label className="block text-xs font-bold text-slate-500 uppercase mb-2">API Key (Header: x-api-key)</label>
+                {!accountKeyLoaded ? (
+                  <div className="text-sm text-slate-400">...</div>
+                ) : accountKey ? (
+                  <div className="flex items-center gap-2">
+                    <code className="flex-1 bg-white p-3 rounded-lg border border-slate-200 font-mono text-sm text-slate-700 break-all">{accountKey.slice(0, 7) + '•'.repeat(20) + accountKey.slice(-4)}</code>
+                    <button onClick={() => copy(accountKey, 'token')} className="p-3 bg-white border border-slate-200 rounded-lg text-slate-500 hover:text-emerald-500 hover:border-emerald-500 shrink-0">{tokenCopied ? <Check size={18} /> : <Copy size={18} />}</button>
+                  </div>
+                ) : (
+                  <button onClick={() => navigate('/api')} className="px-4 py-2 bg-emerald-500 text-white rounded-lg text-sm font-bold hover:bg-emerald-600">أنشئ مفتاح API من صفحة الربط البرمجي</button>
+                )}
+                <p dir="rtl" className="text-xs text-slate-500 mt-2">المفتاح ثابت ولا ينتهي، ويتغير فقط عند توليد مفتاح جديد من صفحة الربط البرمجي. أرسله في الترويسة <code className="bg-slate-100 px-1 rounded" dir="ltr">x-api-key</code>.</p>
               </div>
               <p className="text-xs text-slate-500">الحقل <code className="bg-slate-100 px-1 rounded">content</code> يقبل رابط مباشر (URL) أو Base64. الأنواع المدعومة: text / image / video / audio / document.</p>
 

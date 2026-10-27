@@ -487,8 +487,9 @@ app.get('/api/sessions', authenticateTokenOrApiKey, async (req: any, res) => {
 });
 
 
-// Send Message (Secured)
-app.post('/api/sessions/:sessionId/send', authenticateToken, async (req: any, res) => {
+// Send Message (Secured) — accepts the permanent account API key (ak_...) as well as a dashboard JWT,
+// so external integrations don't break when the 7-day login token expires.
+app.post('/api/sessions/:sessionId/send', authenticateTokenOrApiKey, async (req: any, res) => {
     const { sessionId } = req.params;
     const { number, type, content, caption } = req.body;
 
