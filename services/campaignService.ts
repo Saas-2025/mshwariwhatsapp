@@ -1,5 +1,6 @@
 import { WhatsAppEngine } from './whatsappEngine.js';
 import { storage } from './storage.js';
+import { normalizePhone } from './phone.js';
 
 interface ActiveSession {
     id: string;
@@ -38,12 +39,8 @@ export class CampaignService {
             return text.replace(/{{id}}/g, () => Math.floor(Math.random() * 900000 + 100000).toString());
         };
 
-        const normalizeNumber = (num: string) => {
-            if (!num) return '';
-            const clean = num.replace(/\D/g, '');
-            if (clean.startsWith('01') && clean.length === 11) return '20' + clean.substring(1);
-            return clean;
-        };
+        // Shared rules: Saudi 05…/5… → 966…, Egypt 01… → 20…, "00" stripped; invalid → '' (filtered below)
+        const normalizeNumber = (num: string) => normalizePhone(num) || '';
 
         const uniqueNumbers = [...new Set(
             numbers.map((n: string) => normalizeNumber(n)).filter((n: string) => n.length >= 10)

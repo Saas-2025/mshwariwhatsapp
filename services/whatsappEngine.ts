@@ -18,6 +18,22 @@ import { AutoReplyService } from './autoReplyService.js';
 import { useMongoDBAuthState } from './mongoAuth.js';
 import { AuthState, Message, AIAgent, ChatLog } from '../models/index.js';
 import { getAIResponse } from './aiService.js';
+import { EventEmitter } from 'events';
+import { toUserJid } from './phone.js';
+import { buildMessageContent, detectIncomingType, mapWaStatus, OutType, SendOptions } from './messagePayload.js';
+
+/** Connection state exposed to the integration API (independent of any socket.io client). */
+export type LiveStatus = 'IDLE' | 'CONNECTING' | 'QR' | 'PAIRING' | 'CONNECTED' | 'DISCONNECTED' | 'ERROR';
+export interface LiveState {
+  status: LiveStatus;
+  qr: string | null;          // raw QR payload from Baileys (latest), only while status is QR
+  pairingCode: string | null; // 8-char pairing code, only while status is PAIRING
+  phone: string | null;
+  pushName: string | null;
+  lastSeenAt: Date | null;
+  lastError: string | null;
+  updatedAt: Date;
+}
 
 
 const __filename = fileURLToPath(import.meta.url);
@@ -82,11 +98,67 @@ export class WhatsAppEngine {
   private sentMessageIds = new Set<string>();
   private isShuttingDown = false;
   private flushAuth: (() => Promise<void>) | null = null;
+  // Bumped whenever a socket is replaced on purpose, so events from the old socket are ignored.
+  private generation = 0;
+  private pairingPhone: string | null = null;
+  private pairingRequested = false;
+
+  /**
+   * Engine events (consumed by SessionService for the integration API):
+   *  'state'          (LiveState)  — every connection-state change
+   *  'message.in'     ({ messageId, from, jid, pushName, type, text, timestamp })
+   *  'message.status' ({ messageId, jid, status, timestamp })
+   */
+  public readonly events = new EventEmitter();
+  private live: LiveState = { status: 'IDLE', qr: null, pairingCode: null, phone: null, pushName: null, lastSeenAt: null, lastError: null, updatedAt: new Date() };
 
   constructor(userId: string, sessionId: string) {
     this.userId = userId;
     this.sessionId = sessionId;
     this.instanceId = uuidv4();
+    this.events.setMaxListeners(20);
+  }
+
+  public get liveState(): LiveState {
+    return { ...this.live };
+  }
+
+  /** Seed persisted info (phone / pushName / lastSeenAt / initial status) after a restart. */
+  public seedLiveState(seed: Partial<LiveState>) {
+    this.live = { ...this.live, ...seed, updatedAt: new Date() };
+  }
+
+  private setLive(patch: Partial<LiveState>) {
+    this.live = { ...this.live, ...patch, updatedAt: new Date() };
+    try { this.events.emit('state', this.liveState); } catch (e) { console.error('[Engine] state listener error:', e); }
+  }
+
+  private touch() {
+    this.live.lastSeenAt = new Date();
+  }
+
+  /** True while a Baileys socket exists (connecting, waiting for QR/pairing, or connected). */
+  public get hasSocket(): boolean {
+    return !!this.sock;
+  }
+
+  /** The phone number the current pairing-code attempt is for (null in QR mode). */
+  public get pendingPairingPhone(): string | null {
+    return this.pairingPhone;
+  }
+
+  /**
+   * Drop the current (not yet connected) socket WITHOUT logging out or wiping auth data,
+   * e.g. to switch from QR to pairing-code linking. Events from the old socket are ignored.
+   */
+  async resetSocket() {
+    this.generation++;
+    const old = this.sock;
+    this.sock = null;
+    this.status = 'IDLE';
+    if (this.connectionStabilityTimeout) clearTimeout(this.connectionStabilityTimeout);
+    try { if (old) await old.end(undefined); } catch { /* ignore */ }
+    this.setLive({ status: 'IDLE', qr: null, pairingCode: null });
   }
 
   // Auth path is no longer needed but we keep folder logic just in case or remove if safe
@@ -97,7 +169,8 @@ export class WhatsAppEngine {
   /**
    * Initialize Session
    */
-  async startSession(onQR: (qr: string) => void, onConnected: () => void, onError?: (reason: any) => void) {
+  async startSession(onQR: (qr: string) => void, onConnected: () => void, onError?: (reason: any) => void, options?: { pairingPhone?: string | null }) {
+    if (options && 'pairingPhone' in options) this.pairingPhone = options.pairingPhone || null;
     if (this.isShuttingDown) return; // e.g. a pending reconnect firing after SIGTERM
     if (this.sock || this.status === 'CONNECTED') {
       console.log(`[Engine] Session ${this.sessionId} is already active/connecting. Ignoring start request.`);
@@ -106,6 +179,9 @@ export class WhatsAppEngine {
     }
 
     this.status = 'QR';
+    const gen = ++this.generation;
+    this.pairingRequested = false;
+    this.setLive({ status: 'CONNECTING', lastError: null });
     console.log(`[Engine] Starting Baileys socket for session ${this.sessionId} (Mongo Auth)...`);
 
     try {
@@ -169,12 +245,30 @@ export class WhatsAppEngine {
 
       // Handle Connection Updates
       this.sock.ev.on('connection.update', async (update: any) => {
+        if (gen !== this.generation) return; // stale socket (replaced via resetSocket)
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
-          console.log(`[Engine] QR Code generated for ${this.sessionId}`);
-          const qrDataUrl = `data:image/png;base64,${qr}`;
-          onQR(qrDataUrl);
+          if (this.pairingPhone && !this.sock?.authState?.creds?.registered) {
+            // Pairing-code linking: ask WhatsApp for an 8-char code instead of showing the QR
+            if (!this.pairingRequested) {
+              this.pairingRequested = true;
+              try {
+                const code = await this.sock.requestPairingCode(this.pairingPhone);
+                console.log(`[Engine] Pairing code generated for ${this.sessionId}`);
+                if (gen === this.generation) this.setLive({ status: 'PAIRING', pairingCode: code, qr: null });
+              } catch (e: any) {
+                this.pairingRequested = false;
+                console.error(`[Engine] requestPairingCode failed for ${this.sessionId}:`, e?.message || e);
+                if (gen === this.generation) this.setLive({ status: 'ERROR', lastError: 'PAIRING_FAILED: ' + (e?.message || 'unknown') });
+              }
+            }
+          } else {
+            console.log(`[Engine] QR Code generated for ${this.sessionId}`);
+            const qrDataUrl = `data:image/png;base64,${qr}`;
+            this.setLive({ status: 'QR', qr, pairingCode: null });
+            onQR(qrDataUrl);
+          }
         }
 
         if (connection === 'open') {
@@ -211,6 +305,13 @@ export class WhatsAppEngine {
           }
 
           this.status = 'CONNECTED';
+          this.pairingPhone = null;
+          const me = this.sock?.user || {};
+          this.setLive({
+            status: 'CONNECTED', qr: null, pairingCode: null, lastError: null, lastSeenAt: new Date(),
+            phone: phoneNumber ? String(phoneNumber).split('@')[0].replace(/\D/g, '') : this.live.phone,
+            pushName: me.name || me.notify || this.sock?.authState?.creds?.me?.name || this.live.pushName
+          });
           if (this.connectionStabilityTimeout) clearTimeout(this.connectionStabilityTimeout);
           this.connectionStabilityTimeout = setTimeout(() => {
             this.retryCount = 0;
@@ -266,9 +367,11 @@ export class WhatsAppEngine {
           if (shouldReconnect) {
             const delay = isConflict ? 20000 : Math.min(Math.pow(2, this.retryCount) * 1000, 30000);
             this.retryCount++;
+            this.setLive({ status: 'CONNECTING', qr: null, pairingCode: null });
             setTimeout(() => this.startSession(onQR, onConnected), delay);
           } else {
             this.status = 'ERROR';
+            this.setLive({ status: reason === 440 ? 'ERROR' : 'DISCONNECTED', qr: null, pairingCode: null, lastError: String(reason || 'stopped') });
             if (reason !== 440) await this.cleanupData();
             if (onError) onError(reason || 'stopped');
           }
@@ -281,6 +384,31 @@ export class WhatsAppEngine {
           await saveCreds();
         } catch (err) {
           console.error('[Engine] Failed to save credentials:', err);
+        }
+        const credName = this.sock?.authState?.creds?.me?.name;
+        if (gen === this.generation && this.status === 'CONNECTED' && credName && credName !== '~' && credName !== this.live.pushName) {
+          this.setLive({ pushName: credName });
+        }
+      });
+
+      // --- Delivery receipts for messages we sent (integration API → message.status webhooks) ---
+      this.sock.ev.on('messages.update', (updates: any[]) => {
+        if (gen !== this.generation) return;
+        for (const u of updates || []) {
+          if (!u?.key?.fromMe || !u.key.id || u.update?.status === undefined || u.update?.status === null) continue;
+          const status = mapWaStatus(u.update.status);
+          if (!status) continue;
+          this.events.emit('message.status', { messageId: u.key.id, jid: u.key.remoteJid, status, timestamp: new Date() });
+        }
+      });
+      this.sock.ev.on('message-receipt.update', (updates: any[]) => {
+        if (gen !== this.generation) return;
+        for (const u of updates || []) {
+          if (!u?.key?.fromMe || !u.key.id) continue;
+          const r = u.receipt || {};
+          const status = (r.readTimestamp || r.playedTimestamp) ? 'read' : (r.receiptTimestamp ? 'delivered' : null);
+          if (!status) continue;
+          this.events.emit('message.status', { messageId: u.key.id, jid: u.key.remoteJid, status, timestamp: new Date() });
         }
       });
 
@@ -311,7 +439,9 @@ export class WhatsAppEngine {
 
       // 2. Fallback: Parse Incoming Messages to extract sender number/name
       this.sock.ev.on('messages.upsert', async ({ messages, type }: { messages: any[], type: string }) => {
+        if (gen !== this.generation) return;
         console.log(`[Engine] messages.upsert event: ${messages.length} messages, Type: ${type}`);
+        this.touch();
 
         if (type === 'notify' || type === 'append') {
           const contactsToUpdate = [];
@@ -414,6 +544,28 @@ export class WhatsAppEngine {
               if (transcript) {
                 textContent = transcript;
                 console.log(`[STT] Voice note from ${remoteJid} → "${transcript.slice(0, 80)}"`);
+              }
+            }
+
+            // --- Integration API event (signed webhook dispatched by SessionService) ---
+            if (type === 'notify') {
+              const inType = detectIncomingType(messageContent);
+              if (inType !== 'unknown' || textContent) {
+                const alt = (msg.key as any)?.remoteJidAlt || (msg.key as any)?.senderPn;
+                const fromNumber = (alt && String(alt).includes('@s.whatsapp.net'))
+                  ? String(alt).split('@')[0].replace(/\D/g, '')
+                  : (remoteJid.includes('@s.whatsapp.net') ? remoteJid.split('@')[0].replace(/\D/g, '') : remoteJid.split('@')[0]);
+                try {
+                  this.events.emit('message.in', {
+                    messageId: msg.key.id,
+                    from: fromNumber,
+                    jid: remoteJid,
+                    pushName: pushName || null,
+                    type: inType,
+                    text: textContent || '',
+                    timestamp: new Date((Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000)) * 1000)
+                  });
+                } catch (e) { console.error('[Engine] message.in listener error:', e); }
               }
             }
 
@@ -536,7 +688,7 @@ export class WhatsAppEngine {
                     : (remoteJid.includes('@s.whatsapp.net') ? remoteJid.split('@')[0].replace(/\D/g, '') : '');
 
                 // Record the inbound message (skipped if saving is disabled for this session)
-                if (saveConvos) await this.logChat(remoteJid, 'user', textContent, pushName, 'manual', senderNumber);
+                if (saveConvos) await this.logChat(remoteJid, 'user', textContent, pushName, 'manual', senderNumber, msg.key.id, detectIncomingType(messageContent));
 
                 if (replyDisabled) {
                   console.log(`[Reply] SKIP ${remoteJid}: auto-reply is OFF for this session (master switch "التشغيل العام").`);
@@ -763,6 +915,7 @@ export class WhatsAppEngine {
     } catch (error) {
       console.error('[Engine] Failed to start session:', error);
       this.status = 'ERROR';
+      this.setLive({ status: 'ERROR', qr: null, pairingCode: null, lastError: (error as any)?.message || 'start failed' });
       throw error;
     }
   }
@@ -788,60 +941,21 @@ export class WhatsAppEngine {
     }
   }
 
-  async send(to: string, type: 'text' | 'image' | 'audio' | 'video' | 'document', content: string, caption?: string) {
+  /**
+   * Send a message. Numbers are normalized (Saudi/Egypt local formats → international);
+   * JIDs are used as-is. Returns the real WhatsApp message id.
+   * Without `opts` the message content is exactly what it always was (legacy callers);
+   * `opts` (mimeType / fileName) is used by the integration API.
+   */
+  async send(to: string, type: OutType, content: string, caption?: string, opts?: SendOptions): Promise<{ success: true; timestamp: number; messageId: string | null; jid: string }> {
     if (this.status !== 'CONNECTED' || !this.sock) throw new Error("Device is not connected!");
 
-    const jid = to.includes('@') ? to : `${to}@s.whatsapp.net`;
+    const jid = toUserJid(to);
     console.log(`[API] Sending ${type} to ${to}...`);
 
     try {
-      let sentMsg;
-      if (type === 'text') {
-        // Plain text message
-        sentMsg = await this.sock.sendMessage(jid, { text: content });
-      } else {
-        // Media message handling
-        const isUrl = content.startsWith('http://') || content.startsWith('https://');
-
-        if (isUrl) {
-          // A. Handle URL (Best for n8n/Automation)
-          console.log(`[API] Detected Media URL for ${type}`);
-
-          if (type === 'image') {
-            sentMsg = await this.sock.sendMessage(jid, { image: { url: content }, caption: caption });
-          } else if (type === 'audio') {
-            sentMsg = await this.sock.sendMessage(jid, { audio: { url: content }, ptt: true }); // Send as Voice Note
-          } else if (type === 'video') {
-            sentMsg = await this.sock.sendMessage(jid, { video: { url: content }, caption: caption });
-          } else if (type === 'document') {
-            // Try to guess mimetype or default to pdf (WhatsApp requires mimetype for documents usually)
-            // Ideally we'd fetch HEAD to check content-type, but for now we default to pdf/octet-stream
-            // n8n users should ensure their URL is direct.
-            sentMsg = await this.sock.sendMessage(jid, {
-              document: { url: content },
-              mimetype: 'application/pdf',
-              fileName: caption || content.split('/').pop() || 'file.pdf'
-            });
-          }
-
-        } else {
-          // B. Handle Base64 (Legacy/Direct Upload)
-          const base64Part = content.includes(',') ? content.split(',')[1] : content;
-          if (!base64Part) throw new Error("Invalid media content: Base64 data missing");
-
-          const buffer = Buffer.from(base64Part, 'base64');
-
-          if (type === 'image') {
-            sentMsg = await this.sock.sendMessage(jid, { image: buffer, caption: caption });
-          } else if (type === 'audio') {
-            sentMsg = await this.sock.sendMessage(jid, { audio: buffer, ptt: true });
-          } else if (type === 'video') {
-            sentMsg = await this.sock.sendMessage(jid, { video: buffer, caption: caption });
-          } else if (type === 'document') {
-            sentMsg = await this.sock.sendMessage(jid, { document: buffer, mimetype: 'application/pdf', fileName: caption || 'file.pdf' });
-          }
-        }
-      }
+      const payload = buildMessageContent(type, content, caption, opts);
+      const sentMsg = await this.sock.sendMessage(jid, payload);
 
       if (sentMsg?.key?.id) {
         this.sentMessageIds.add(sentMsg.key.id);
@@ -864,8 +978,9 @@ export class WhatsAppEngine {
 
         setTimeout(() => this.sentMessageIds.delete(sentMsg.key.id!), 15000);
       }
+      this.touch();
 
-      return { success: true, timestamp: Date.now() };
+      return { success: true, timestamp: Date.now(), messageId: sentMsg?.key?.id || null, jid };
     } catch (error) {
       console.error(`[API] Send failed:`, error);
       throw error;
@@ -885,6 +1000,8 @@ export class WhatsAppEngine {
     } finally {
       await this.cleanupData();
       this.status = 'IDLE';
+      this.pairingPhone = null;
+      this.setLive({ status: 'DISCONNECTED', qr: null, pairingCode: null });
     }
   }
 
@@ -934,7 +1051,7 @@ export class WhatsAppEngine {
 
   async validateNumber(phone: string): Promise<boolean> {
     if (this.status !== 'CONNECTED' || !this.sock) return false;
-    const jid = phone.includes('@') ? phone : `${phone}@s.whatsapp.net`;
+    const jid = toUserJid(phone);
     try {
       const result = await this.sock.onWhatsApp(jid);
       return result && result.length > 0 && result[0].exists;
@@ -942,6 +1059,23 @@ export class WhatsAppEngine {
       console.error(`Failed to validate number ${phone}`, err);
       return false;
     }
+  }
+
+  /**
+   * Check many numbers in ONE WhatsApp query. Input must already be normalized digits.
+   * Returns a map number → exists. Throws when not connected.
+   */
+  async checkNumbers(numbers: string[]): Promise<Record<string, boolean>> {
+    if (this.status !== 'CONNECTED' || !this.sock) throw new Error('Device is not connected!');
+    const out: Record<string, boolean> = {};
+    numbers.forEach(n => { out[n] = false; });
+    if (numbers.length === 0) return out;
+    const res: any[] = (await this.sock.onWhatsApp(...numbers.map(n => `${n}@s.whatsapp.net`))) || [];
+    for (const r of res) {
+      const n = String(r?.jid || '').split('@')[0].split(':')[0];
+      if (n in out) out[n] = !!r.exists;
+    }
+    return out;
   }
 
   // --- AI Agent helpers (per-session config + conversation memory) ---
@@ -966,13 +1100,15 @@ export class WhatsAppEngine {
     }
   }
 
-  private async logChat(remoteJid: string, role: 'user' | 'assistant', text: string, pushName?: string, source: 'ai' | 'keyword' | 'manual' = 'manual', senderNumber?: string) {
+  private async logChat(remoteJid: string, role: 'user' | 'assistant', text: string, pushName?: string, source: 'ai' | 'keyword' | 'manual' = 'manual', senderNumber?: string, messageId?: string, msgType?: string) {
     try {
       await ChatLog.create({
         sessionId: this.sessionId,
         userId: this.userId,
         remoteJid,
         senderNumber: senderNumber || '',
+        ...(messageId ? { messageId } : {}),
+        ...(msgType && msgType !== 'unknown' ? { type: msgType } : {}),
         role,
         text: (text || '').slice(0, 4000),
         pushName,

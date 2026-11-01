@@ -13,7 +13,9 @@ export interface IChatLog extends Document {
     role: 'user' | 'assistant';
     text: string;
     pushName?: string;
-    source?: 'ai' | 'keyword' | 'manual';
+    source?: 'ai' | 'keyword' | 'manual' | 'api';
+    messageId?: string;    // WhatsApp message id when known
+    type?: string;         // text | image | audio | video | document | ...
     timestamp: number;
     createdAt?: string;
 }
@@ -26,7 +28,9 @@ const ChatLogSchema = new Schema<IChatLog>({
     role: { type: String, enum: ['user', 'assistant'], required: true },
     text: { type: String, default: '' },
     pushName: { type: String },
-    source: { type: String, enum: ['ai', 'keyword', 'manual'], default: 'ai' },
+    source: { type: String, enum: ['ai', 'keyword', 'manual', 'api'], default: 'ai' },
+    messageId: { type: String },
+    type: { type: String, default: 'text' },
     timestamp: { type: Number, required: true }
 }, { timestamps: true });
 

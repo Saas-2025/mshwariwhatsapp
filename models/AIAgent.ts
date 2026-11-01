@@ -16,6 +16,9 @@ export interface IKnowledgeDocument {
   name: string;
   content: string;
   chars?: number;
+  size?: number;       // original upload size in bytes
+  mimeType?: string;
+  createdAt?: Date;
 }
 
 export interface IGroqKey {
@@ -61,7 +64,10 @@ const KnowledgeDocumentSchema = new Schema({
   id: { type: String, required: true },
   name: { type: String, required: true },
   content: { type: String, required: true },
-  chars: { type: Number, default: 0 }
+  chars: { type: Number, default: 0 },
+  size: { type: Number },
+  mimeType: { type: String },
+  createdAt: { type: Date }
 }, { _id: false });
 
 const GroqKeySchema = new Schema({
