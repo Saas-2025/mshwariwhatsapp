@@ -656,6 +656,24 @@ export class WhatsAppEngine {
       } catch (err) {
         console.error('[Engine] Failed to unmute chat:', err);
       }
+      // Integration: the customer system mirrors the paused flag, so it must see the command
+      // (customer → message.in, staff on the phone → message.out source=phone). Found in the v1.1 cross-test.
+      if (type === 'notify' && remoteJid && !remoteJid.includes('@g.us') && !remoteJid.includes('@broadcast') && this.integrationWants()) {
+        const number = this.numberFor(remoteJid, msg.key);
+        if (msg.key.fromMe) {
+          if (!(msg.key.id && this.sentMessageIds.has(msg.key.id))) {
+            this.emitOut({ messageId: msg.key.id, jid: remoteJid, to: number, type: 'text', text: textContent, source: 'phone' });
+          }
+        } else {
+          try {
+            this.events.emit('message.in', {
+              messageId: msg.key.id, from: number, jid: remoteJid, pushName: msg.pushName || null,
+              type: 'text', text: textContent, aiHandled: false,
+              timestamp: new Date((Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000)) * 1000)
+            });
+          } catch (e) { console.error('[Engine] message.in listener error:', e); }
+        }
+      }
       // If it's a command, we don't want to trigger auto-replies or takeover
       return null;
     }

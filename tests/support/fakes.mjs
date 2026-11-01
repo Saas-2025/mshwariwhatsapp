@@ -41,14 +41,14 @@ const ts = () => Math.floor(Date.now() / 1000);
 export const inboundText = (from, text, { id, pushName = 'عميل' } = {}) =>
     ({ key: key(from, id), message: { conversation: text }, pushName, messageTimestamp: ts() });
 
-export const inboundImage = (from, bytes, { id, caption, mimetype = 'image/jpeg', pushName = 'عميل' } = {}) =>
-    ({ key: key(from, id), message: { imageMessage: { mimetype, caption, fileLength: bytes.length } }, pushName, messageTimestamp: ts(), __bytes: bytes });
+export const inboundImage = (from, bytes, { id, caption, mimetype = 'image/jpeg', pushName = 'عميل', fileLength } = {}) =>
+    ({ key: key(from, id), message: { imageMessage: { mimetype, caption, fileLength: fileLength || bytes.length } }, pushName, messageTimestamp: ts(), __bytes: bytes });
 
 export const inboundVoice = (from, bytes, { id, seconds = 2, pushName = 'عميل' } = {}) =>
     ({ key: key(from, id), message: { audioMessage: { mimetype: 'audio/ogg; codecs=opus', ptt: true, seconds, fileLength: bytes.length } }, pushName, messageTimestamp: ts(), __bytes: bytes });
 
-export const inboundDocument = (from, bytes, { id, fileName = 'file.pdf', mimetype = 'application/pdf', caption, pushName = 'عميل' } = {}) =>
-    ({ key: key(from, id), message: { documentMessage: { mimetype, fileName, caption, fileLength: bytes.length } }, pushName, messageTimestamp: ts(), __bytes: bytes });
+export const inboundDocument = (from, bytes, { id, fileName = 'file.pdf', mimetype = 'application/pdf', caption, pushName = 'عميل', fileLength } = {}) =>
+    ({ key: key(from, id), message: { documentMessage: { mimetype, fileName, caption, fileLength: fileLength || bytes.length } }, pushName, messageTimestamp: ts(), __bytes: bytes });
 
 export const phoneReply = (to, text, { id } = {}) =>
     ({ key: key(to, id || `PHONE${Date.now()}${++seq}`, true), message: { conversation: text }, messageTimestamp: ts() });

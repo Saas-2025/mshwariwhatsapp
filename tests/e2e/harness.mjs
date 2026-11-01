@@ -17,7 +17,7 @@
 //   POST /suspend {apiKey, active}
 //   POST /mock-connect {deviceId, phone?, pushName?}   → fake linked phone
 //   POST /mock-disconnect {deviceId}
-//   POST /inbound {deviceId, from, text?, kind?: text|image|audio|document, base64?, mimeType?, fileName?, caption?, seconds?, pushName?, messageId?}
+//   POST /inbound {deviceId, from, text?, kind?: text|image|audio|document, base64?, mimeType?, fileName?, caption?, seconds?, pushName?, messageId?, declaredSize? (simulate >16 MB)}
 //   POST /phone-reply {deviceId, to, text}
 //   POST /campaign-send {deviceId, to, text}
 //   POST /emit {deviceId, event: message.status, payload: {messageId, status}}   (also message.in for v1 tests)
@@ -57,7 +57,7 @@ const allSends = () => Array.from(sendLists.entries()).flatMap(([deviceId, list]
 
 const json = (res, code, body) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
 
-http.createServer((req, res) => {
+const control = http.createServer((req, res) => {
     let raw = '';
     req.on('data', c => raw += c);
     req.on('end', async () => {
@@ -96,7 +96,7 @@ http.createServer((req, res) => {
             if (route === 'POST /inbound') {
                 const from = String(body.from || '').replace(/\D/g, '');
                 const bytes = body.base64 ? Buffer.from(String(body.base64).replace(/^data:[^,]*,/, ''), 'base64') : null;
-                const opts = { id: body.messageId, pushName: body.pushName || 'عميل' };
+                const opts = { id: body.messageId, pushName: body.pushName || 'عميل', ...(body.declaredSize ? { fileLength: Number(body.declaredSize) } : {}) };
                 const kind = body.kind || 'text';
                 const msg = kind === 'image' ? inboundImage(from, bytes, { ...opts, caption: body.caption, mimetype: body.mimeType || 'image/jpeg' })
                     : kind === 'audio' ? inboundVoice(from, bytes, { ...opts, seconds: body.seconds || 2 })
@@ -128,4 +128,8 @@ http.createServer((req, res) => {
             json(res, 500, { error: err.message });
         }
     });
-}).listen(Number(process.env.CONTROL_PORT || 3098), '127.0.0.1', () => console.log(`[harness] control on 127.0.0.1:${process.env.CONTROL_PORT || 3098}${fakeAI ? ' (offline AI)' : ''}`));
+});
+// Long keep-alive: clients poll the DB between control calls; Node's 5 s default races with socket reuse (ECONNRESET).
+control.keepAliveTimeout = 120000;
+control.headersTimeout = 125000;
+control.listen(Number(process.env.CONTROL_PORT || 3098), '127.0.0.1', () => console.log(`[harness] control on 127.0.0.1:${process.env.CONTROL_PORT || 3098}${fakeAI ? ' (offline AI)' : ''}`));
