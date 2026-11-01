@@ -9,7 +9,9 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHmac, randomUUID } from 'node:crypto';
 
-const MONGO = process.env.TEST_MONGO_URI;
+// Each test file gets its own database (node --test runs files in parallel and each one drops its DB)
+const withDbSuffix = (uri, suffix) => { const u = new URL(uri); u.pathname = '/' + (u.pathname.slice(1) || 'test') + suffix; return u.toString(); };
+const MONGO = process.env.TEST_MONGO_URI ? withDbSuffix(process.env.TEST_MONGO_URI, '_v1') : undefined;
 const skip = !MONGO ? 'TEST_MONGO_URI not set' : false;
 
 let api, base, hookSrv, hookUrl, mongoose, models, SessionService, deliverWebhook, engine, device, apiKey;
@@ -228,7 +230,7 @@ test('message.in and device.status webhooks (deduplicated)', { skip }, async () 
     engine.events.emit('message.in', { messageId: 'IN1', from: '966501234567', jid: '966501234567@s.whatsapp.net', pushName: 'أحمد', type: 'text', text: 'رصيد إجازاتي؟', timestamp: new Date() });
     const m = await waitFor(() => received.find(x => x.event === 'message.in'));
     assert.ok(m); assert.equal(m.valid, true);
-    assert.deepEqual(Object.keys(m.body.data).sort(), ['from', 'messageId', 'pushName', 'text', 'timestamp', 'type']);
+    assert.deepEqual(Object.keys(m.body.data).sort(), ['aiHandled', 'from', 'messageId', 'pushName', 'text', 'timestamp', 'type']);
     assert.equal(m.body.data.text, 'رصيد إجازاتي؟');
 
     const st = { status: 'CONNECTED', qr: null, pairingCode: null, phone: '966555555555', pushName: 'HR', lastSeenAt: new Date(), lastError: null, updatedAt: new Date() };
