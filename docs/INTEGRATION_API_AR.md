@@ -152,11 +152,11 @@
 {
   "url": "https://hr.example.com/api/v1/whatsapp/webhook.php?d=sess_1793520898383",
   "secret": "سلسلة-عشوائية-طويلة-لا-تقل-عن-16-حرفاً",
-  "events": ["message.in", "message.status", "device.status"]
+  "events": ["message.in", "message.status", "device.status", "message.out", "conversation.handoff"]
 }
 ```
 الرد: `{ "url": "...", "events": [...] }` — **السر لا يُعاد أبداً**.
-- `events` اختياري (الافتراضي الأحداث الثلاثة).
+- `events` اختياري (الافتراضي جميع الأحداث الخمسة). الحدثان `message.out` و`conversation.handoff` جديدان في الإصدار 1.1 — انظر القسم 10.
 - عند تحديث الرابط يمكن حذف `secret` للإبقاء على السر المخزَّن.
 - لإيقاف الـ Webhook: `{ "url": null }`.
 - يجب أن يكون الرابط `http/https` وعنواناً عاماً (تُرفض العناوين الداخلية مثل `localhost` و`10.x` و`192.168.x` بـ `INVALID_URL`). يُنصح باستخدام `https`.
@@ -180,7 +180,9 @@ X-Mshwari-Signature: sha256=<hex HMAC-SHA256(secret, timestamp + "." + rawBody)>
 
 | الحدث | `data` |
 |---|---|
-| `message.in` | `{ messageId, from, pushName, type, text, timestamp }` — `type`: text/image/video/audio/document/sticker/location/contact/reaction؛ `text` هو النص أو التعليق، وللرسائل الصوتية النص المُفرَّغ عند توفّره |
+| `message.in` | `{ messageId, from, pushName, type, text, timestamp, aiHandled, media?, transcript?, sentiment?, handedOff? }` — `type`: text/image/video/audio/document/sticker/location/contact/reaction؛ `text` هو النص أو التعليق، وللرسائل الصوتية النص المُفرَّغ عند توفّره (التفاصيل في القسم 10) |
+| `message.out` | `{ messageId, to, type, text, media?, source, timestamp }` — كل ما يرسله الجهاز من غير هذه الواجهة (رد الذكاء الاصطناعي، الرد الآلي، الكتابة من الجوال، الحملات، لوحة التحكم) |
+| `conversation.handoff` | تحويل المحادثة من الذكاء الاصطناعي إلى فريقكم — انظر القسم 10 |
 | `message.status` | `{ messageId, to, status, timestamp, error? }` — `status`: `delivered` / `read` / `failed`، ويصل **فقط للرسائل المرسلة عبر هذه الواجهة**؛ الحالات تتقدم ولا ترجع (لن يصلك `delivered` بعد `read`) |
 | `device.status` | `{ status, phone, pushName }` — عند تغيّر حالة الجهاز (QR / PAIRING / CONNECTED / DISCONNECTED / ERROR)، دون تكرار نفس الحالة |
 | `webhook.test` | `{ message, status }` — من زر الاختبار فقط |
@@ -303,11 +305,12 @@ app.post('/api/v1/whatsapp/webhook', express.raw({ type: 'application/json' }), 
 ### `GET /devices/:id/conversations/:number/messages?limit=50&before=`
 ```json
 { "success": true, "data": [
-  { "messageId": "3EB0...", "direction": "in", "type": "text", "text": "السلام عليكم", "status": "received", "source": "manual", "timestamp": "..." },
+  { "messageId": "3EB0...", "direction": "in", "type": "text", "text": "السلام عليكم", "status": "received", "source": "customer", "sentiment": { "label": "neutral", "score": 0, "emotion": "neutral" }, "timestamp": "..." },
+  { "messageId": "3EB2...", "direction": "in", "type": "audio", "text": "أريد رصيد إجازاتي", "transcript": "أريد رصيد إجازاتي", "media": { "mediaId": "med_…", "mimeType": "audio/ogg; codecs=opus", "size": 9397, "durationSec": 4, "ptt": true }, "status": "received", "source": "customer", "timestamp": "..." },
   { "messageId": "3EB1...", "direction": "out", "type": "text", "text": "وعليكم السلام", "status": "read", "source": "api", "timestamp": "..." }
 ] }
 ```
-الرسائل مرتبة من الأقدم للأحدث داخل الصفحة. للصفحة الأقدم مرّر `before` = `timestamp` أول رسالة. `status` للرسائل الصادرة عبر هذه الواجهة يعكس آخر حالة تسليم؛ `source`: `api` / `ai` / `keyword` / `manual`.
+الرسائل مرتبة من الأقدم للأحدث داخل الصفحة. للصفحة الأقدم مرّر `before` = `timestamp` أول رسالة. `status` للرسائل الصادرة عبر هذه الواجهة يعكس آخر حالة تسليم. `source`: `customer` (وارد) / `ai` / `autoreply` / `phone` (كُتب من الجوال) / `campaign` / `dashboard` / `api`. وتظهر `media` و`transcript` و`sentiment` عند توفرها (لعرض الصور وتشغيل الرسائل الصوتية استخدم `GET /devices/:id/media/:mediaId`).
 
 ### `GET /devices/:id/analytics?days=14`
 ```json
@@ -336,9 +339,9 @@ app.post('/api/v1/whatsapp/webhook', express.raw({ type: 'application/json' }), 
 
 ### `PUT /devices/:id/agent`
 ```json
-{ "enabled": true, "systemPrompt": "أنت مساعد الموارد البشرية..." }
+{ "enabled": true, "systemPrompt": "أنت مساعد الموارد البشرية...", "handoffEnabled": true, "handoffMessage": "", "negativeHandoffAfter": 0 }
 ```
-الحقلان اختياريان. يعيد كائن المساعد كاملاً.
+كل الحقول اختيارية. يعيد كائن المساعد كاملاً (ويتضمن حقول التحويل الثلاثة — انظر القسم 10).
 
 ### `POST /devices/:id/agent/knowledge` — `{ "title": "...", "content": "..." }`
 ### `PUT /devices/:id/agent/knowledge/:entryId` — `{ "title"?: "...", "content"?: "..." }`
@@ -369,6 +372,8 @@ app.post('/api/v1/whatsapp/webhook', express.raw({ type: 'application/json' }), 
 | 404 | `ENTRY_NOT_FOUND` / `DOCUMENT_NOT_FOUND` | عنصر المعرفة/المستند غير موجود |
 | 404 | `WEBHOOK_NOT_CONFIGURED` | لا يوجد Webhook لاختباره |
 | 404 | `NOT_FOUND` | مسار غير موجود |
+| 404 | `MEDIA_NOT_FOUND` | الملف غير موجود |
+| 410 | `MEDIA_EXPIRED` | انتهت مدة الاحتفاظ بالملف |
 | 409 | `PLAN_LIMIT` | وصلت للحد الأقصى من الأجهزة في الباقة |
 | 409 | `DEVICE_NOT_CONNECTED` | الجهاز غير متصل بواتساب |
 | 413 | `PAYLOAD_TOO_LARGE` | حجم الطلب أكبر من 50 ميجابايت |
@@ -378,9 +383,12 @@ app.post('/api/v1/whatsapp/webhook', express.raw({ type: 'application/json' }), 
 | 422 | `INVALID_URL` | رابط Webhook/وسائط غير صالح أو داخلي |
 | 422 | `MEDIA_TOO_LARGE` / `FILE_TOO_LARGE` | الملف أكبر من المسموح |
 | 422 | `UNSUPPORTED_FILE_TYPE` / `DOCUMENT_UNREADABLE` / `DOCUMENT_EMPTY` | مشكلة في المستند المرفوع |
+| 422 | `AUDIO_CONVERSION_FAILED` | تعذّر تحويل الملف الصوتي إلى رسالة صوتية |
+| 422 | `MEDIA_FETCH_FAILED` | تعذّر تحميل الملف الصوتي من الرابط |
 | 429 | `RATE_LIMITED` | تجاوز حد الإرسال — انتظر `Retry-After` ثانية |
 | 500 | `SEND_FAILED` / `CONNECT_FAILED` / `CHECK_FAILED` / `INTERNAL_ERROR` | خطأ أثناء التنفيذ — أعد المحاولة لاحقاً |
 | 503 | `SERVICE_UNAVAILABLE` | البوابة قيد الإقلاع/إعادة التشغيل — أعد المحاولة بعد ثوانٍ |
+| 503 | `AI_UNAVAILABLE` | لا يوجد مفتاح ذكاء اصطناعي للجهاز أو الخدمة غير متاحة (تحليل المشاعر) |
 
 ---
 
@@ -394,3 +402,110 @@ app.post('/api/v1/whatsapp/webhook', express.raw({ type: 'application/json' }), 
 - خصّص رقماً مستقلاً لرموز التحقق (OTP) عن رقم الإعلانات/التعاميم.
 - استخدم `check-numbers` أو `validate: true` لتجنّب الإرسال لأرقام غير موجودة (كثرتها مؤشر سلبي).
 - استخدم `clientRef` دائماً حتى لا تؤدي إعادة المحاولة من نظامك إلى رسائل مكررة.
+
+---
+
+## 10. الإصدار 1.1 — تحويل المحادثات للدعم، المحادثات الكاملة، الوسائط، تحليل المشاعر
+
+كل ما سبق باقٍ كما هو ومتوافق مع الإصدار السابق. الإضافات أدناه تعمل فقط للأجهزة التي لها Webhook تكامل (القسم 4).
+
+### 10.1 الوسائط (صور، رسائل صوتية، ملفات)
+عند وصول صورة أو فيديو أو رسالة صوتية أو مستند أو ملصق، تحفظ البوابة الملف وتضيف إلى `message.in` الحقل:
+```json
+"media": { "mediaId": "med_554bf26b59914a059c10a1af09340a6b", "mimeType": "audio/ogg; codecs=opus", "fileName": null, "size": 9397, "durationSec": 4, "ptt": true, "caption": "…" }
+```
+- `ptt: true` = رسالة صوتية (Voice note). `durationSec` للصوت والفيديو. `caption` للتعليق.
+- الحد الأقصى 16 ميجابايت للملف؛ الأكبر يصل بوصفه فقط مع `mediaId: null` و`tooLarge: true`.
+- تُحفظ الملفات **7 أيام على الأقل** (قابلة للزيادة من إعدادات البوابة) ثم تُحذف: انقلها إلى نظامك بعد استلام الحدث (في مهمة لاحقة وليس داخل طلب الـ Webhook).
+- الملفات المرسلة من الجهاز (رد الذكاء الاصطناعي الصوتي، ما يُرسل من الجوال، ورسائل الواجهة بصيغة Base64) تُحفظ بنفس الطريقة. ما يُرسل برابط يظهر بالشكل `{ mediaId: null, url }`.
+
+#### `GET /devices/:id/media/:mediaId`
+يعيد الملف نفسه (وليس JSON) مع `Content-Type` و`Content-Disposition` (اسم الملف). الصور والصوت والفيديو `inline`، والملفات `attachment`.
+الأخطاء: `404 MEDIA_NOT_FOUND`، `410 MEDIA_EXPIRED` (انتهت مدة الاحتفاظ).
+
+### 10.2 إضافات `message.in`
+| الحقل | المعنى |
+|---|---|
+| `media` | انظر 10.1 |
+| `transcript` | النص المُفرَّغ من الرسالة الصوتية (عند توفر مفتاح الذكاء الاصطناعي) |
+| `sentiment` | `{ "label": "positive"\|"neutral"\|"negative", "score": -1..1, "emotion": "angry"\|"frustrated"\|"sad"\|"happy"\|"satisfied"\|"neutral"\|"confused" }` — يُحذف عند عدم توفر مفتاح ذكاء اصطناعي (اعتمد على تحليلك البديل) |
+| `aiHandled` | `true` إذا ردّ المساعد الذكي (أو الرد الآلي) على هذه الرسالة |
+| `handedOff` | `true` إذا تسببت هذه الرسالة في تحويل المحادثة لفريقكم |
+
+ملاحظة: يصل `message.in` بعد إرسال رد المساعد (بضع ثوانٍ) حتى تكون `aiHandled` دقيقة.
+
+### 10.3 الحدث `message.out`
+كل رسالة يرسلها الجهاز **من غير** `POST /devices/:id/messages` (رسائل الواجهة لا تُكرَّر هنا لأنكم أرسلتموها بأنفسكم):
+```json
+{ "messageId": "3EB0…", "to": "966501234567", "type": "text", "text": "يبدأ الدوام 7:30", "source": "ai", "timestamp": "…" }
+```
+`source`: `ai` (رد المساعد الذكي) / `autoreply` (قاعدة رد آلي) / `phone` (كتبها موظف من الجوال) / `campaign` (حملة أو رسالة مجدولة) / `dashboard` (لوحة تحكم البوابة أو واجهة الإرسال القديمة). وقد يتضمن `media`.
+
+### 10.4 الحدث `conversation.handoff` (تحويل المحادثة لفريق الدعم)
+```json
+{
+  "number": "966501230002",
+  "pushName": "منى",
+  "reason": "complaint",
+  "category": "complaint",
+  "summary": "العميلة تشتكي من تأخر الرد على طلبها وتطلب متابعة موظف.",
+  "lastMessage": "عندي شكوى على التأخير",
+  "sentiment": { "label": "negative", "score": -0.8, "emotion": "angry" },
+  "timestamp": "…"
+}
+```
+- `reason`: `customer_request` (طلب موظفاً أو طلب تغيير) / `ai_cannot_answer` (السؤال خارج قاعدة المعرفة) / `negative_sentiment` (مشاعر سلبية متكررة) / `complaint`.
+- `category`: `support` / `change_request` / `complaint` / `inquiry`.
+- `summary`: ملخص المشكلة من الذكاء الاصطناعي (1–3 جمل). عند تعذّر ذلك يكون آخر رسالة.
+
+**كيف يعمل:** عند اشتراككم في هذا الحدث (وتفعيل `handoffEnabled` — الافتراضي)، يُوجَّه المساعد الذكي لتحويل المحادثة عندما يطلب العميل موظفاً، أو لا تغطي قاعدة المعرفة سؤاله، أو لديه مشكلة أو شكوى، أو يطلب تعديلاً/تغييراً. عند التحويل:
+1. يُرسل للعميل رد قصير (`handoffMessage` أو النص الافتراضي «سيتم تحويلك لفريق الدعم المختص…») — **أرسلوا رقم التذكرة بأنفسكم** عبر `POST /devices/:id/messages`.
+2. يتوقف البوت (الذكاء الاصطناعي والرد الآلي) لهذه المحادثة **حتى تستأنفوه** (10.5). رسائل العميل تستمر بالوصول عبر `message.in` (مع `aiHandled: false`).
+3. يُرسل الحدث مرة واحدة فقط لكل فترة توقف.
+4. اختيارياً: تحويل تلقائي عند تكرار المشاعر السلبية `negativeHandoffAfter` مرات متتالية (0 = معطّل).
+
+الكتابة من الجوال أثناء التحويل لا تُنهي الإيقاف، وتصل لكم كـ `message.out` بمصدر `phone`.
+
+### 10.5 إيقاف/استئناف البوت لمحادثة
+`GET /devices/:id/chats/:number/bot` ← `{ "number": "966501230002", "paused": true, "until": null }`
+
+`PUT /devices/:id/chats/:number/bot`
+```json
+{ "paused": true, "minutes": 60 }
+```
+- `minutes` اختياري؛ بدونه يكون الإيقاف **حتى الاستئناف** (`until: null`).
+- `{ "paused": false }` يستأنف البوت (ويسمح بتحويل جديد لاحقاً).
+
+### 10.6 تحليل المشاعر
+`POST /devices/:id/sentiment`
+```json
+{ "texts": ["شكراً لكم", "خدمة سيئة"] }
+```
+← `[{ "label": "positive", "score": 0.8, "emotion": "satisfied" }, { "label": "negative", "score": -0.8, "emotion": "angry" }]`
+
+حتى 20 نصاً في طلب واحد (استدعاء واحد للذكاء الاصطناعي)، 20 طلباً في الدقيقة لكل جهاز. يستخدم مفاتيح Groq الخاصة بالجهاز (مع التبديل التلقائي عند نفاد الحد) أو مفتاح البوابة، و Gemini كبديل إن توفر. بدون مفتاح: `503 AI_UNAVAILABLE`.
+
+### 10.7 إعدادات التحويل في المساعد
+`PUT /devices/:id/agent` يقبل أيضاً:
+| الحقل | المعنى |
+|---|---|
+| `handoffEnabled` | تفعيل التحويل لفريقكم (الافتراضي `true`) |
+| `handoffMessage` | الرد القصير عند التحويل (حتى 500 حرف؛ فارغ = النص الافتراضي) |
+| `negativeHandoffAfter` | تحويل تلقائي بعد N رسائل سلبية متتالية (0–20، و0 = معطّل) |
+
+### 10.8 إرسال رسائل صوتية من المتصفح
+`POST /devices/:id/messages` مع `type: "audio"`:
+```json
+{ "to": "0501234567", "type": "audio", "ptt": true, "mediaBase64": "data:audio/webm;base64,GkXfo…", "mimeType": "audio/webm" }
+```
+- يقبل أي صوت من المتصفح (`audio/webm`، `audio/ogg`، `audio/mpeg`، `audio/mp4`، `wav`) ويحوّله إلى OGG/Opus ليظهر كرسالة صوتية.
+- `ptt: false` يرسله كملف صوتي عادي بدون تحويل.
+- يعمل أيضاً مع `mediaUrl` (يُحمَّل الملف ثم يُحوَّل، حتى 16 ميجابايت).
+- الأخطاء: `422 AUDIO_CONVERSION_FAILED`، `422 MEDIA_FETCH_FAILED`.
+- المستندات تحتفظ باسم الملف (`fileName`) كما في الإصدار 1.
+
+### 10.9 مثال: تذكرة دعم كاملة في نظامكم
+1. يصلكم `conversation.handoff` ← أنشئوا تذكرة بالملخص والتصنيف.
+2. أرسلوا للعميل: `POST /messages { "to": number, "text": "تم فتح تذكرة رقم 1234" }`.
+3. تابعوا المحادثة: `message.in` (مع الصور والصوت) و`message.out` (ردود موظفيكم من الجوال).
+4. عند إغلاق التذكرة: `PUT /chats/:number/bot { "paused": false }` ليعود المساعد الذكي.
