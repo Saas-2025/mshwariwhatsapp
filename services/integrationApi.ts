@@ -16,6 +16,11 @@ import { base64Bytes, OutType } from './messagePayload.js';
 import { deliverWebhook, isPublicHttpUrl, recentDeliveries, INTEGRATION_EVENTS, IntegrationWebhookConfig } from './integrationWebhooks.js';
 import { ApiMessage, ChatLog, Contact, Session, AIAgent } from '../models/index.js';
 import * as Agent from './agentService.js';
+import { openMedia, saveMedia, purgeSessionMedia, MediaDescriptor } from './mediaStore.js';
+import { transcodeToOggOpus } from './audio.js';
+import { analyzeSentiment, hasAIKey } from './aiService.js';
+import { UNTIL_RESUMED, isUntilResumed } from './handoff.js';
+import { MutedChat } from '../models/index.js';
 
 export const INTEGRATION_API_VERSION = '1.0.0';
 
@@ -125,6 +130,47 @@ const statusView = async (s: ActiveSession) => {
     return out;
 };
 
+/** Download a public media URL with a size cap and timeout (used to transcode audio). */
+const fetchMediaBytes = async (url: string, max: number): Promise<{ buf: Buffer; mime: string }> => {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 20000);
+    try {
+        const res = await fetch(url, { signal: ctrl.signal, redirect: 'follow' });
+        if (!res.ok) throw new ApiError(422, 'MEDIA_FETCH_FAILED', `تعذّر تحميل الملف من الرابط (HTTP ${res.status})`);
+        const len = Number(res.headers.get('content-length') || 0);
+        if (len > max) throw new ApiError(422, 'MEDIA_TOO_LARGE', `حجم الملف أكبر من ${max / 1024 / 1024} ميجابايت`);
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length > max) throw new ApiError(422, 'MEDIA_TOO_LARGE', `حجم الملف أكبر من ${max / 1024 / 1024} ميجابايت`);
+        return { buf, mime: (res.headers.get('content-type') || '').split(';')[0] };
+    } catch (e: any) {
+        if (e instanceof ApiError) throw e;
+        throw new ApiError(422, 'MEDIA_FETCH_FAILED', 'تعذّر تحميل الملف من الرابط');
+    } finally {
+        clearTimeout(t);
+    }
+};
+
+const decodeBase64 = (content: string): Buffer => Buffer.from(content.includes(',') ? content.split(',')[1] : content, 'base64');
+
+/** ChatLog source → contract source names. */
+const SOURCE_OUT: Record<string, string> = { ai: 'ai', keyword: 'autoreply', manual: 'dashboard', api: 'api', phone: 'phone', campaign: 'campaign', dashboard: 'dashboard' };
+
+/** Every JID a number can appear under in this session (phone JID + LID chats resolved to that number). */
+const chatJidsFor = async (sessionId: string, number: string): Promise<string[]> => {
+    const jids = new Set<string>([`${number}@s.whatsapp.net`]);
+    (await ChatLog.distinct('remoteJid', { sessionId, senderNumber: number })).forEach((j: any) => { if (j) jids.add(String(j)); });
+    return Array.from(jids);
+};
+
+const botView = (number: string, rows: any[]) => {
+    const now = Date.now();
+    const active = rows.filter(r => r.mutedUntil ? new Date(r.mutedUntil).getTime() > now : true);
+    if (active.length === 0) return { number, paused: false, until: null };
+    const forever = active.some(r => !r.mutedUntil || isUntilResumed(r.mutedUntil));
+    const until = forever ? null : new Date(Math.max(...active.map(r => new Date(r.mutedUntil).getTime()))).toISOString();
+    return { number, paused: true, until };
+};
+
 const DEFAULT_PROMPT: string = (AIAgent.schema.path('systemPrompt') as any)?.defaultValue || '';
 
 const knowledgeView = (e: any) => ({
@@ -145,6 +191,9 @@ const documentView = (d: any) => ({
 const agentView = (a: any) => ({
     enabled: !!a?.isActive,
     systemPrompt: a?.systemPrompt ?? DEFAULT_PROMPT,
+    handoffEnabled: a ? a.handoffEnabled !== false : true,
+    handoffMessage: a?.handoffMessage || '',
+    negativeHandoffAfter: Number(a?.negativeHandoffAfter) || 0,
     knowledge: (a?.knowledgeBase || []).map(knowledgeView),
     documents: (a?.documents || []).map(documentView)
 });
@@ -287,6 +336,7 @@ export const createIntegrationRouter = () => {
         const s = getDevice(req);
         await SessionService.deleteSession(s.id, s.userId);
         await ApiMessage.deleteMany({ sessionId: s.id }).catch(() => { /* TTL cleans up anyway */ });
+        await purgeSessionMedia(s.id).catch(() => { /* sweeper cleans up anyway */ });
         SessionService.notifyUser(s.userId);
         ok(res, { deleted: true });
     });
@@ -382,6 +432,9 @@ export const createIntegrationRouter = () => {
             }
         }
 
+        const ptt = type === 'audio' ? b.ptt !== false : undefined;
+        if (b.ptt !== undefined && typeof b.ptt !== 'boolean') throw new ApiError(422, 'VALIDATION_ERROR', 'ptt يجب أن تكون true أو false');
+
         // Idempotency on clientRef: a retried request returns the original result instead of re-sending
         if (clientRef) {
             const prev: any = await ApiMessage.findOne({ sessionId: s.id, clientRef }).lean();
@@ -401,9 +454,24 @@ export const createIntegrationRouter = () => {
             if (!exists) throw new ApiError(422, 'NUMBER_NOT_REGISTERED', 'الرقم غير مسجل في واتساب');
         }
 
+        // Voice note: any browser audio (webm/ogg/mp3/mp4/wav) → OGG/Opus mono, as WhatsApp requires
+        let sendMime = mimeType;
+        if (type === 'audio' && ptt) {
+            const src = mediaUrl ? (await fetchMediaBytes(content, MAX_MEDIA_BYTES)).buf : decodeBase64(content);
+            let ogg: Buffer;
+            try {
+                ogg = await transcodeToOggOpus(src);
+            } catch (e: any) {
+                console.error('[Integration] audio conversion failed:', e?.message);
+                throw new ApiError(422, 'AUDIO_CONVERSION_FAILED', 'تعذّر تحويل الملف الصوتي إلى رسالة صوتية (تأكد أنه ملف صوتي صالح)');
+            }
+            sendMime = 'audio/ogg; codecs=opus';
+            content = `data:audio/ogg;base64,${ogg.toString('base64')}`;
+        }
+
         let sent;
         try {
-            sent = await s.engine.send(to, type, content, type === 'text' ? undefined : (caption ?? text), { mimeType, fileName });
+            sent = await s.engine.send(to, type, content, type === 'text' ? undefined : (caption ?? text), { mimeType: sendMime, fileName, ...(type === 'audio' ? { ptt } : {}) }, { source: 'integration' });
         } catch (e: any) {
             if (/not connected/i.test(e?.message || '')) throw new ApiError(409, 'DEVICE_NOT_CONNECTED', 'الجهاز غير متصل بواتساب');
             console.error(`[Integration] send failed [${s.id}]:`, e?.message || e);
@@ -426,9 +494,18 @@ export const createIntegrationRouter = () => {
         try {
             const rec = await storage.getItem('sessions', { id: s.id });
             if (!(rec && rec.saveConversations === false)) {
+                let media: MediaDescriptor | null = null;
+                if (type !== 'text') {
+                    const isUrlContent = content.startsWith('http://') || content.startsWith('https://');
+                    media = isUrlContent
+                        ? { mediaId: null, mimeType: sendMime || 'application/octet-stream', fileName: fileName || null, size: 0, url: content }
+                        : await saveMedia(s.id, decodeBase64(content), { mimeType: sendMime || (content.startsWith('data:') ? content.slice(5, content.indexOf(';')) : 'application/octet-stream'), fileName: fileName || null, ptt, direction: 'out', messageId }).catch(() => null);
+                    if (media && (caption || text)) media = { ...media, caption: caption || text };
+                }
                 await ChatLog.create({
                     sessionId: s.id, userId: s.userId, remoteJid: sent.jid, senderNumber: to,
-                    role: 'assistant', text: preview.slice(0, 4000), source: 'api', messageId, type,
+                    role: 'assistant', text: (type === 'text' ? preview : (caption || text || '')).slice(0, 4000), source: 'api', messageId, type,
+                    ...(media ? { media } : {}),
                     timestamp: Math.floor(now.getTime() / 1000)
                 });
             }
@@ -548,9 +625,86 @@ export const createIntegrationRouter = () => {
             type: m.type || 'text',
             text: m.text || '',
             status: m.role === 'user' ? 'received' : (statusById[m.messageId] || 'sent'),
-            source: m.source || null,
+            source: m.role === 'user' ? 'customer' : (SOURCE_OUT[m.source] || m.source || null),
+            ...(m.media ? { media: m.media } : {}),
+            ...(m.transcript ? { transcript: m.transcript } : {}),
+            ...(m.sentiment ? { sentiment: m.sentiment } : {}),
             timestamp: iso(m.timestamp * 1000)
         })));
+    });
+
+    // ---- Media (received / sent media kept for the conversation view) ----
+    router.get('/devices/:id/media/:mediaId', async (req: any, res: any) => {
+        const s = getDevice(req);
+        const mediaId = String(req.params.mediaId || '');
+        if (!/^med_[a-f0-9]{32}$/.test(mediaId)) throw new ApiError(404, 'MEDIA_NOT_FOUND', 'الملف غير موجود');
+        const r = await openMedia(s.id, mediaId);
+        if (r.status === 'missing') throw new ApiError(404, 'MEDIA_NOT_FOUND', 'الملف غير موجود');
+        if (r.status === 'expired') throw new ApiError(410, 'MEDIA_EXPIRED', 'انتهت مدة الاحتفاظ بالملف');
+        const d = r.doc;
+        const name = d.fileName || mediaId;
+        res.status(200);
+        res.set('Content-Type', d.mimeType || 'application/octet-stream');
+        res.set('Content-Length', String(d.size));
+        res.set('Content-Disposition', `${/^(image|audio|video)\//.test(d.mimeType) ? 'inline' : 'attachment'}; filename="${name.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '')}"; filename*=UTF-8''${encodeURIComponent(name)}`);
+        res.set('Cache-Control', 'private, max-age=86400');
+        res.set('X-Content-Type-Options', 'nosniff');
+        await new Promise<void>((resolve, reject) => {
+            r.stream.on('error', reject).on('end', () => resolve());
+            r.stream.pipe(res);
+        });
+    });
+
+    // ---- Pause / resume the bot (AI + auto-replies) for one chat ----
+    router.get('/devices/:id/chats/:number/bot', async (req: any, res: any) => {
+        const s = getDevice(req);
+        const number = normalizePhone(decodeURIComponent(String(req.params.number || '')));
+        if (!number) throw new ApiError(422, 'INVALID_NUMBER', 'رقم المحادثة غير صالح');
+        const jids = await chatJidsFor(s.id, number);
+        ok(res, botView(number, await MutedChat.find({ sessionId: s.id, chatId: { $in: jids } }).lean()));
+    });
+
+    router.put('/devices/:id/chats/:number/bot', async (req: any, res: any) => {
+        const s = getDevice(req);
+        const number = normalizePhone(decodeURIComponent(String(req.params.number || '')));
+        if (!number) throw new ApiError(422, 'INVALID_NUMBER', 'رقم المحادثة غير صالح');
+        const b = req.body || {};
+        if (typeof b.paused !== 'boolean') throw new ApiError(422, 'VALIDATION_ERROR', 'paused يجب أن تكون true أو false');
+        let minutes: number | null = null;
+        if (b.minutes !== undefined && b.minutes !== null) {
+            minutes = Number(b.minutes);
+            if (!Number.isFinite(minutes) || minutes < 1 || minutes > 60 * 24 * 365) throw new ApiError(422, 'VALIDATION_ERROR', 'minutes من 1 إلى 525600 (أو احذفه للإيقاف حتى الاستئناف)');
+        }
+        const jids = await chatJidsFor(s.id, number);
+        if (b.paused) {
+            const until = minutes ? new Date(Date.now() + minutes * 60000) : UNTIL_RESUMED;
+            for (const chatId of jids) {
+                await MutedChat.updateOne({ sessionId: s.id, chatId }, { $set: { mutedUntil: until }, $setOnInsert: { createdAt: new Date() } }, { upsert: true });
+            }
+        } else {
+            await MutedChat.deleteMany({ sessionId: s.id, chatId: { $in: jids } });
+            s.engine.resetHandoff(jids);
+        }
+        ok(res, botView(number, await MutedChat.find({ sessionId: s.id, chatId: { $in: jids } }).lean()));
+    });
+
+    // ---- Sentiment (batch, ≤ 20 texts, one AI call) ----
+    router.post('/devices/:id/sentiment', async (req: any, res: any) => {
+        const s = getDevice(req);
+        const texts = req.body?.texts;
+        if (!Array.isArray(texts) || texts.length === 0 || texts.length > 20 || texts.some((t: any) => typeof t !== 'string')) {
+            throw new ApiError(422, 'VALIDATION_ERROR', 'texts يجب أن تكون مصفوفة نصوص من 1 إلى 20');
+        }
+        const agent = await Agent.getAgent(s.userId, s.id) || await Agent.getAgent(s.userId, null);
+        if (!hasAIKey(agent)) throw new ApiError(503, 'AI_UNAVAILABLE', 'لا يوجد مفتاح ذكاء اصطناعي مفعّل لهذا الجهاز');
+        const retryAfter = takeSlot(`sentiment:${s.id}`, 20);
+        if (retryAfter) {
+            res.set('Retry-After', String(retryAfter));
+            throw new ApiError(429, 'RATE_LIMITED', `تجاوزت حد تحليل المشاعر (20 طلب/دقيقة). أعد المحاولة بعد ${retryAfter} ثانية`, { retryAfter });
+        }
+        const out = await analyzeSentiment(agent, texts);
+        if (!out) throw new ApiError(503, 'AI_UNAVAILABLE', 'خدمة الذكاء الاصطناعي غير متاحة حالياً، حاول لاحقاً');
+        ok(res, out);
     });
 
     // ---- Analytics ----
@@ -607,7 +761,14 @@ export const createIntegrationRouter = () => {
         const b = req.body || {};
         if (b.enabled !== undefined && typeof b.enabled !== 'boolean') throw new ApiError(422, 'VALIDATION_ERROR', 'enabled يجب أن تكون true أو false');
         const systemPrompt = str(b.systemPrompt, 'systemPrompt', { max: 8000 });
-        const saved = await Agent.setAgentFields(s.userId, s.id, { isActive: b.enabled, systemPrompt });
+        if (b.handoffEnabled !== undefined && typeof b.handoffEnabled !== 'boolean') throw new ApiError(422, 'VALIDATION_ERROR', 'handoffEnabled يجب أن تكون true أو false');
+        const handoffMessage = b.handoffMessage === null ? '' : str(b.handoffMessage, 'handoffMessage', { max: 500 });
+        let negativeHandoffAfter: number | undefined;
+        if (b.negativeHandoffAfter !== undefined) {
+            negativeHandoffAfter = Number(b.negativeHandoffAfter);
+            if (!Number.isInteger(negativeHandoffAfter) || negativeHandoffAfter < 0 || negativeHandoffAfter > 20) throw new ApiError(422, 'VALIDATION_ERROR', 'negativeHandoffAfter رقم صحيح من 0 إلى 20 (0 = إيقاف)');
+        }
+        const saved = await Agent.setAgentFields(s.userId, s.id, { isActive: b.enabled, systemPrompt, handoffEnabled: b.handoffEnabled, handoffMessage, negativeHandoffAfter });
         ok(res, agentView(saved));
     });
 
