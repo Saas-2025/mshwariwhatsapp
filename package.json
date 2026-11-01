@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "build:server": "tsc -p tsconfig.server.json",
     "start:prod": "node dist-server/server.js",
-    "test": "npm run build:server && node --test tests/unit.test.mjs tests/unit-v11.test.mjs tests/integration-api.test.mjs tests/integration-v11.test.mjs"
+    "test": "npm run build:server && node --test tests/unit.test.mjs tests/unit-v11.test.mjs tests/integration-api.test.mjs tests/integration-v11.test.mjs",
+    "start:hostinger": "node dist-server/server.js"
   },
   "dependencies": {
     "@types/cors": "^2.8.19",
@@ -59,5 +60,8 @@
     "ts-node": "^10.9.2",
     "typescript": "5.3.3",
     "vite": "^5.0.8"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

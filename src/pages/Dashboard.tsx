@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { Smartphone, MessageSquare, Send, Bot, Inbox, Activity, BarChart3, PieChart, Crown, CreditCard, ArrowLeft, Users, UserCheck, UserX, Package, TrendingUp, Shield } from 'lucide-react';
 import { detectRegion, regionPrice, Region } from '../lib/region';
 
-const baseUrl = () => (import.meta.env.VITE_API_URL || 'http://localhost:3050').replace(/\/$/, '');
+const baseUrl = () => (import.meta.env.VITE_API_URL || window.location.origin).replace(/\/$/, '');
 
 const Dashboard = () => {
   const [data, setData] = useState<any>(null);

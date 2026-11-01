@@ -3,6 +3,7 @@ import express from 'express';
 import cors from 'cors';
 import { createServer } from 'http';
 import path from 'path';
+import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { Server } from 'socket.io';
 import { WhatsAppEngine } from './services/whatsappEngine.js';
@@ -49,7 +50,18 @@ app.use(cors({
 app.use(express.json({ limit: '50mb' })); // Combined Body Parser (JSON)
 app.use(express.urlencoded({ extended: true, limit: '50mb' })); // Body Parser (URL Encoded)
 
-app.get('/', (req, res) => res.send('WhatsApp Gateway API is Running 🚀 (V: 1.0.3)')); // Single Root Route
+// Single-app hosting (Hostinger Node.js / any VPS): when the built frontend is
+// present next to the server (`dist/`, from `npm run build`) it is served from
+// the same origin, so one app hosts both the dashboard and the API. The
+// frontend then talks to `window.location.origin` (VITE_API_URL unset).
+// Set SERVE_FRONTEND=false to keep the API-only behaviour (frontend on Vercel).
+const FRONTEND_DIR = path.resolve(process.cwd(), 'dist');
+const SERVE_FRONTEND = process.env.SERVE_FRONTEND !== 'false' && fs.existsSync(path.join(FRONTEND_DIR, 'index.html'));
+if (SERVE_FRONTEND) {
+    app.use(express.static(FRONTEND_DIR, { index: false, maxAge: '1h' }));
+} else {
+    app.get('/', (req, res) => res.send('WhatsApp Gateway API is Running 🚀 (V: 1.0.3)')); // Single Root Route
+}
 
 const httpServer = createServer(app);
 const io = new Server(httpServer, {
@@ -2391,6 +2403,15 @@ setInterval(() => {
 app.get('/api/health-check', (req, res) => {
     res.status(200).send('OK');
 });
+
+// SPA fallback for the bundled dashboard (client-side routes like /sessions/123).
+// Registered last so every /api route and socket.io keep priority.
+if (SERVE_FRONTEND) {
+    app.use((req: any, res: any, next: any) => {
+        if (req.method !== 'GET' || req.path.startsWith('/api') || req.path.startsWith('/socket.io')) return next();
+        res.sendFile(path.join(FRONTEND_DIR, 'index.html'));
+    });
+}
 
 // ---------------------------------------------------------
 // GRACEFUL SHUTDOWN (Render sends SIGTERM on every deploy/restart)

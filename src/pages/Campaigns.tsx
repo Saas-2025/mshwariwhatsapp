@@ -7,7 +7,7 @@ interface CampaignsProps {
     socket: any;
 }
 
-const apiBase = () => (import.meta.env.VITE_API_URL || 'http://localhost:3050').replace(/\/$/, '');
+const apiBase = () => (import.meta.env.VITE_API_URL || window.location.origin).replace(/\/$/, '');
 const token = () => localStorage.getItem('token');
 
 const TYPE_META: Record<string, { icon: React.ReactNode; label: string }> = {

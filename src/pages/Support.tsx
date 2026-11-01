@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { LifeBuoy, Plus, Paperclip, Send, X, CheckCircle, AlertCircle, MessageSquare, Lock, Crown, RefreshCw, ShieldCheck, ShieldAlert, ArrowRight } from 'lucide-react';
 
-const baseUrl = () => (import.meta.env.VITE_API_URL || 'http://localhost:3050').replace(/\/$/, '');
+const baseUrl = () => (import.meta.env.VITE_API_URL || window.location.origin).replace(/\/$/, '');
 const token = () => localStorage.getItem('token');
 
 const fileToBase64 = (file: File): Promise<string> =>

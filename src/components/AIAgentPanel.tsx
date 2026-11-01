@@ -41,7 +41,7 @@ const MODELS = [
   { id: 'openai/gpt-oss-20b', label: 'GPT-OSS 20B — متوازن' },
 ];
 
-const baseUrl = () => (import.meta.env.VITE_API_URL || 'http://localhost:3050').replace(/\/$/, '');
+const baseUrl = () => (import.meta.env.VITE_API_URL || window.location.origin).replace(/\/$/, '');
 const authHeaders = () => ({ 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token')}` });
 
 const AIAgentPanel: React.FC<{ sessionId: string }> = ({ sessionId }) => {

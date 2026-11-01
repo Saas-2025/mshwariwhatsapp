@@ -3,7 +3,7 @@ import { Logo } from '../components/Logo';
 import { CONTACTS } from '../lib/region';
 import { Copy, Check, KeyRound, RefreshCw, Download, FileText, Server, ShieldCheck, AlertTriangle, MessageCircle, Eye, EyeOff, Plug, BookOpen } from 'lucide-react';
 
-const apiBase = () => (import.meta.env.VITE_API_URL || 'http://localhost:3050').replace(/\/$/, '');
+const apiBase = () => (import.meta.env.VITE_API_URL || window.location.origin).replace(/\/$/, '');
 const token = () => localStorage.getItem('token');
 const authHeaders = () => ({ 'Content-Type': 'application/json', Authorization: `Bearer ${token()}` });
 

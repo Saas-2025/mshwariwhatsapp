@@ -29,7 +29,7 @@ const App = () => {
 
   useEffect(() => {
     // Fetch System Settings
-    let apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:3050';
+    let apiUrl = import.meta.env.VITE_API_URL || window.location.origin;
     if (apiUrl.endsWith('/')) apiUrl = apiUrl.slice(0, -1);
     fetch(`${apiUrl}/api/settings`)
       .then(res => res.json())

@@ -36,7 +36,7 @@ const ContactList: React.FC = () => {
     const fetchSessions = async () => {
         try {
             const token = localStorage.getItem('token');
-            const res = await fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:3050'}/api/sessions`, {
+            const res = await fetch(`${import.meta.env.VITE_API_URL || window.location.origin}/api/sessions`, {
                 headers: { Authorization: `Bearer ${token}` }
             });
             const data = await res.json();
@@ -56,7 +56,7 @@ const ContactList: React.FC = () => {
         setLoading(true);
         try {
             const token = localStorage.getItem('token');
-            const res = await fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:3050'}/api/sessions/${sessionId}/contacts`, {
+            const res = await fetch(`${import.meta.env.VITE_API_URL || window.location.origin}/api/sessions/${sessionId}/contacts`, {
                 headers: { Authorization: `Bearer ${token}` }
             });
             const data = await res.json();
