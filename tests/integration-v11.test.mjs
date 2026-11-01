@@ -323,3 +323,22 @@ test('media retention: expired bytes are purged → 410 MEDIA_EXPIRED', { skip }
     const files = await mongoose.connection.db.collection('integration_media.files').countDocuments({ _id: doc.gridId });
     assert.equal(files, 0, 'GridFS bytes deleted');
 });
+
+test('#bot (customer or staff on the phone) resumes the bot AND is reported (message.in / message.out phone)', { skip }, async () => {
+    // found in the Mudawem cross-test: the command used to return before any event was emitted
+    await call('PUT', `/devices/${device.id}/chats/${C3}/bot`, { paused: true });
+    hooks.length = 0;
+    await engine.processMessage(inboundText(C3, '#bot', { id: 'BOT-IN' }), 'notify');
+    const inn = await waitFor(() => ofEvent('message.in', d => d.messageId === 'BOT-IN')[0]);
+    assert.ok(inn, 'message.in for #bot');
+    assert.equal(inn.body.data.text, '#bot');
+    assert.equal(inn.body.data.aiHandled, false);
+    assert.equal((await call('GET', `/devices/${device.id}/chats/${C3}/bot`)).json.data.paused, false);
+
+    await call('PUT', `/devices/${device.id}/chats/${C3}/bot`, { paused: true });
+    await engine.processMessage(phoneReply(C3, '#bot', { id: 'BOT-PHONE' }), 'notify');
+    const out = await waitFor(() => ofEvent('message.out', d => d.messageId === 'BOT-PHONE')[0]);
+    assert.ok(out, 'message.out for staff #bot');
+    assert.equal(out.body.data.source, 'phone');
+    assert.equal((await call('GET', `/devices/${device.id}/chats/${C3}/bot`)).json.data.paused, false);
+});
