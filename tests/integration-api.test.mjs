@@ -13,7 +13,7 @@ const MONGO = process.env.TEST_MONGO_URI;
 const skip = !MONGO ? 'TEST_MONGO_URI not set' : false;
 
 let api, base, hookSrv, hookUrl, mongoose, models, SessionService, deliverWebhook, engine, device, apiKey;
-const SECRET = 'mock-secret-' + randomUUID();
+let SECRET = 'mock-secret-' + randomUUID(); // the receiver always verifies with the CURRENT secret
 const received = [];       // verified webhook deliveries
 let hookFailuresLeft = 0;  // make the receiver fail N times (retry test)
 const sendCalls = [];
@@ -258,6 +258,29 @@ test('webhook retries: 2 failures then success → 3 attempts', { skip }, async 
     hookFailuresLeft = 0;
     const off = await deliverWebhook(device.id, { url: hookUrl, secret: SECRET, events: ['device.status'] }, 'message.in', {});
     assert.equal(off, null); // event not subscribed
+});
+
+test('retries use the CURRENT webhook config (secret rotated / webhook removed mid-retry)', { skip }, async () => {
+    const live = { url: hookUrl, secret: SECRET, events: ['message.in'] };
+    received.length = 0;
+    hookFailuresLeft = 1;
+    const p = deliverWebhook(device.id, () => live, 'message.in', { messageId: 'ROT1' });
+    await new Promise(r => setTimeout(r, 100));          // 1st attempt failed (500)
+    SECRET = live.secret = 'rotated-' + randomUUID();     // customer rotates the secret
+    const rec = await p;
+    assert.equal(rec.ok, true);
+    assert.equal(rec.attempts, 2);
+    assert.equal(received.at(-1).valid, true);             // signed with the NEW secret
+    hookFailuresLeft = 1;
+    let cfg = { ...live };
+    const p2 = deliverWebhook(device.id, () => cfg, 'message.in', { messageId: 'ROT2' });
+    await new Promise(r => setTimeout(r, 100));
+    cfg = null;                                            // webhook removed
+    const rec2 = await p2;
+    assert.equal(rec2.ok, false);
+    assert.equal(rec2.attempts, 1);
+    assert.match(rec2.error, /removed/);
+    hookFailuresLeft = 0;
 });
 
 test('conversations + analytics map ChatLog rows', { skip }, async () => {

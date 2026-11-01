@@ -106,9 +106,19 @@ const postOnce = async (cfg: IntegrationWebhookConfig, event: string, rawBody: s
  * Fire-and-forget delivery with retries. Resolves with the final record (useful for tests and
  * the `webhook/test` endpoint); callers on hot paths should not await it.
  */
-export const deliverWebhook = async (deviceId: string, cfg: IntegrationWebhookConfig | null | undefined, event: IntegrationEvent, data: any, maxAttempts = RETRY_DELAYS_MS.length): Promise<DeliveryRecord | null> => {
-    if (!cfg || !cfg.url || !cfg.secret) return null;
-    if (event !== 'webhook.test' && !(cfg.events || []).includes(event)) return null;
+type CfgSource = IntegrationWebhookConfig | null | undefined | (() => IntegrationWebhookConfig | null | undefined);
+
+const usable = (cfg: IntegrationWebhookConfig | null | undefined, event: IntegrationEvent): cfg is IntegrationWebhookConfig =>
+    !!cfg && !!cfg.url && !!cfg.secret && (event === 'webhook.test' || (cfg.events || []).includes(event));
+
+/**
+ * `cfg` may be a getter: it is then re-read before EVERY attempt, so a retry after the customer
+ * rotated the secret (or changed / removed the URL) is signed with the current secret and sent to
+ * the current URL — or dropped when the webhook was removed / the event unsubscribed.
+ */
+export const deliverWebhook = async (deviceId: string, cfg: CfgSource, event: IntegrationEvent, data: any, maxAttempts = RETRY_DELAYS_MS.length): Promise<DeliveryRecord | null> => {
+    const current = () => (typeof cfg === 'function' ? cfg() : cfg);
+    if (!usable(current(), event)) return null;
 
     const rawBody = JSON.stringify({ event, deviceId, timestamp: new Date().toISOString(), data });
     const rec: DeliveryRecord = { id: randomUUID(), event, attempts: 0, ok: false, httpStatus: null, error: null, at: new Date().toISOString() };
@@ -116,7 +126,9 @@ export const deliverWebhook = async (deviceId: string, cfg: IntegrationWebhookCo
     const attempts = Math.max(1, Math.min(maxAttempts, RETRY_DELAYS_MS.length));
     for (let i = 0; i < attempts; i++) {
         if (RETRY_DELAYS_MS[i] > 0) await new Promise(r => setTimeout(r, RETRY_DELAYS_MS[i]));
-        const r = await postOnce(cfg, event, rawBody);
+        const cfgNow = current();
+        if (!usable(cfgNow, event)) { rec.error = 'webhook removed or event unsubscribed'; remember(deviceId, rec); return rec; }
+        const r = await postOnce(cfgNow, event, rawBody);
         rec.attempts = i + 1;
         rec.ok = r.ok;
         rec.httpStatus = r.status;
@@ -124,7 +136,7 @@ export const deliverWebhook = async (deviceId: string, cfg: IntegrationWebhookCo
         rec.at = new Date().toISOString();
         remember(deviceId, rec);
         if (r.ok) return rec;
-        console.warn(`[IntegrationWebhook] ${event} → ${cfg.url} attempt ${i + 1}/${attempts} failed: ${r.error}`);
+        console.warn(`[IntegrationWebhook] ${event} → ${cfgNow.url} attempt ${i + 1}/${attempts} failed: ${r.error}`);
     }
     return rec;
 };

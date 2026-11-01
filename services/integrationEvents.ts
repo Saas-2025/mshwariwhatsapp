@@ -45,7 +45,7 @@ export const wireIntegrationEvents = (s: WiredSession) => {
 
         if (!NOTIFY_STATUSES.has(live.status) || lastNotified.get(s.id) === live.status) return;
         lastNotified.set(s.id, live.status);
-        fire(deliverWebhook(s.id, s.integrationWebhook, 'device.status', {
+        fire(deliverWebhook(s.id, () => s.integrationWebhook, 'device.status', {
             status: live.status,
             phone: live.phone || null,
             pushName: live.pushName || null
@@ -53,7 +53,7 @@ export const wireIntegrationEvents = (s: WiredSession) => {
     });
 
     engine.events.on('message.in', (m: any) => {
-        fire(deliverWebhook(s.id, s.integrationWebhook, 'message.in', {
+        fire(deliverWebhook(s.id, () => s.integrationWebhook, 'message.in', {
             messageId: m.messageId,
             from: m.from,
             pushName: m.pushName || null,
@@ -95,7 +95,7 @@ const handleStatus = async (s: WiredSession, u: { messageId: string; status: Del
         return; // not an API message, or not a forward transition
     }
 
-    await deliverWebhook(s.id, s.integrationWebhook, 'message.status', {
+    await deliverWebhook(s.id, () => s.integrationWebhook, 'message.status', {
         messageId: u.messageId,
         to: (updated as any).to,
         status: u.status,
