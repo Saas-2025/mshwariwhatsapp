@@ -103,7 +103,7 @@ export class SchedulerService {
                 const personalizedCaption = replaceVariables(campaign.caption || '');
 
                 // Send via Engine
-                await session.engine.send(recipient.number, campaign.messageType, personalizedContent, personalizedCaption);
+                await session.engine.send(recipient.number, campaign.messageType, personalizedContent, personalizedCaption, undefined, { source: 'campaign' });
 
                 // Update Local & DB State
                 recipient.status = 'sent';

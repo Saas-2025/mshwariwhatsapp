@@ -13,7 +13,7 @@
  */
 import { createHmac, randomUUID } from 'crypto';
 
-export const INTEGRATION_EVENTS = ['message.in', 'message.status', 'device.status'] as const;
+export const INTEGRATION_EVENTS = ['message.in', 'message.status', 'device.status', 'message.out', 'conversation.handoff'] as const;
 export type IntegrationEvent = typeof INTEGRATION_EVENTS[number] | 'webhook.test';
 
 export interface IntegrationWebhookConfig {

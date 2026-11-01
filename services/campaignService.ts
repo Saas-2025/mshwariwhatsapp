@@ -103,7 +103,7 @@ export class CampaignService {
                 const personalizedCaption = replaceVariables(caption);
 
                 await Promise.race([
-                    session.engine.send(finalNumber, type, personalizedContent, personalizedCaption),
+                    session.engine.send(finalNumber, type, personalizedContent, personalizedCaption, undefined, { source: 'campaign' }),
                     new Promise((_, reject) => setTimeout(() => reject(new Error('Send timeout')), 40000))
                 ]);
 

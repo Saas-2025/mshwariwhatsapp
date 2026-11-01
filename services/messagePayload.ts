@@ -8,6 +8,7 @@ export type OutType = 'text' | 'image' | 'audio' | 'video' | 'document';
 export interface SendOptions {
     mimeType?: string;  // explicit MIME type (documents / audio)
     fileName?: string;  // explicit document file name; caption is then sent as a real caption
+    ptt?: boolean;      // audio: true (default) = voice note, false = regular audio file
 }
 
 const EXT_MIME: Record<string, string> = {
@@ -73,7 +74,8 @@ export const buildMessageContent = (type: OutType, content: string, caption?: st
     if (type === 'video') return { video: media, caption: caption || undefined };
     if (type === 'audio') {
         const mimetype = opts.mimeType || dataUrlMime(content) || guessMime(opts.fileName || fromUrlName);
-        return mimetype ? { audio: media, ptt: true, mimetype } : { audio: media, ptt: true };
+        const ptt = opts.ptt !== false;
+        return mimetype ? { audio: media, ptt, mimetype } : { audio: media, ptt };
     }
     const fileName = opts.fileName || fromUrlName || 'file';
     const mimetype = opts.mimeType || dataUrlMime(content) || guessMime(fileName) || 'application/octet-stream';

@@ -1,7 +1,9 @@
 /**
  * Bridges WhatsAppEngine events to the integration API:
  *  - device.status  (connection-state transitions, deduplicated)
- *  - message.in     (every incoming customer message)
+ *  - message.in     (every incoming customer message; media / transcript / sentiment / aiHandled)
+ *  - message.out    (messages the device sent outside POST /devices/:id/messages: ai, autoreply, phone, campaign, dashboard)
+ *  - conversation.handoff (AI → human hand-off)
  *  - message.status (delivery/read receipts for messages SENT THROUGH THE INTEGRATION API only)
  * and persists phone / pushName / lastSeenAt on the session document.
  */
@@ -9,6 +11,7 @@ import { WhatsAppEngine, LiveState } from './whatsappEngine.js';
 import { deliverWebhook, IntegrationWebhookConfig } from './integrationWebhooks.js';
 import { ApiMessage, Session } from '../models/index.js';
 import { DeliveryStatus } from './messagePayload.js';
+import { startMediaSweeper } from './mediaStore.js';
 
 interface WiredSession {
     id: string;
@@ -34,6 +37,8 @@ const fire = (p: Promise<any>) => { p.catch(e => console.error('[Integration] we
 export const wireIntegrationEvents = (s: WiredSession) => {
     const engine = s.engine;
     engine.events.removeAllListeners();
+    engine.setIntegrationProvider(() => (s.integrationWebhook && s.integrationWebhook.url ? s.integrationWebhook.events || [] : []));
+    startMediaSweeper();
 
     engine.events.on('state', (live: LiveState) => {
         if (live.status === 'CONNECTED') {
@@ -59,7 +64,37 @@ export const wireIntegrationEvents = (s: WiredSession) => {
             pushName: m.pushName || null,
             type: m.type,
             text: m.text || '',
+            ...(m.media ? { media: m.media } : {}),
+            ...(m.transcript ? { transcript: m.transcript } : {}),
+            ...(m.sentiment ? { sentiment: m.sentiment } : {}),
+            aiHandled: !!m.aiHandled,
+            ...(m.handedOff ? { handedOff: true } : {}),
             timestamp: (m.timestamp instanceof Date ? m.timestamp : new Date()).toISOString()
+        }));
+    });
+
+    engine.events.on('message.out', (m: any) => {
+        fire(deliverWebhook(s.id, () => s.integrationWebhook, 'message.out', {
+            messageId: m.messageId,
+            to: m.to,
+            type: m.type,
+            text: m.text || '',
+            ...(m.media ? { media: m.media } : {}),
+            source: m.source,
+            timestamp: (m.timestamp instanceof Date ? m.timestamp : new Date()).toISOString()
+        }));
+    });
+
+    engine.events.on('conversation.handoff', (h: any) => {
+        fire(deliverWebhook(s.id, () => s.integrationWebhook, 'conversation.handoff', {
+            number: h.number,
+            pushName: h.pushName || null,
+            reason: h.reason,
+            category: h.category,
+            summary: h.summary || '',
+            lastMessage: h.lastMessage || '',
+            sentiment: h.sentiment || null,
+            timestamp: (h.timestamp instanceof Date ? h.timestamp : new Date()).toISOString()
         }));
     });
 

@@ -9,15 +9,16 @@ import P from 'pino';
 import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { spawn } from 'child_process';
-import ffmpegStatic from 'ffmpeg-static';
 import NodeCache from 'node-cache';
 import { v4 as uuidv4 } from 'uuid';
 import { storage } from './storage.js';
 import { AutoReplyService } from './autoReplyService.js';
 import { useMongoDBAuthState } from './mongoAuth.js';
 import { AuthState, Message, AIAgent, ChatLog } from '../models/index.js';
-import { getAIResponse } from './aiService.js';
+import { getAIResponse, analyzeSentiment, summarizeHandoff, hasAIKey, Sentiment } from './aiService.js';
+import { transcodeToOggOpus, transcodeToWav } from './audio.js';
+import { saveMedia, MEDIA_MAX_BYTES, defaultFileName, MediaDescriptor } from './mediaStore.js';
+import { HANDOFF_TAG_RE, HANDOFF_INSTRUCTION, HUMAN_REQUEST_RE, UNTIL_RESUMED, holdingText, parseHandoffCategory, stripHandoffTags } from './handoff.js';
 import { EventEmitter } from 'events';
 import { toUserJid } from './phone.js';
 import { buildMessageContent, detectIncomingType, mapWaStatus, OutType, SendOptions } from './messagePayload.js';
@@ -48,41 +49,10 @@ const sentMessagesCache = new NodeCache({ stdTTL: 3600, checkperiod: 600 }); // 
 // Human takeover: minutes the bot stays silent after the owner replies manually, then auto-resumes.
 const HUMAN_TAKEOVER_MINUTES = Number(process.env.HUMAN_TAKEOVER_MINUTES) || 60;
 
-// Convert recorded audio (e.g. browser webm/opus) to ogg/opus so WhatsApp accepts it as a voice note.
-const transcodeToOggOpus = (input: Buffer): Promise<Buffer> => new Promise((resolve, reject) => {
-  const ffmpegBin = ffmpegStatic as unknown as (string | null);
-  if (!ffmpegBin) return reject(new Error('ffmpeg not available'));
-  const ff = spawn(ffmpegBin, ['-i', 'pipe:0', '-c:a', 'libopus', '-b:a', '32k', '-ar', '48000', '-ac', '1', '-f', 'ogg', 'pipe:1']);
-  const out: Buffer[] = [];
-  const errs: Buffer[] = [];
-  ff.stdout.on('data', (d: Buffer) => out.push(d));
-  ff.stderr.on('data', (d: Buffer) => errs.push(d));
-  ff.on('error', reject);
-  ff.on('close', (code: number) => (code === 0 && out.length)
-    ? resolve(Buffer.concat(out))
-    : reject(new Error('ffmpeg failed: ' + Buffer.concat(errs).toString().slice(-200))));
-  ff.stdin.on('error', () => { /* ignore EPIPE */ });
-  ff.stdin.write(input);
-  ff.stdin.end();
-});
-
-// Convert any audio to 16kHz mono WAV — the friendliest input for speech-to-text.
-const transcodeToWav = (input: Buffer): Promise<Buffer> => new Promise((resolve, reject) => {
-  const bin = ffmpegStatic as unknown as (string | null);
-  if (!bin) return reject(new Error('ffmpeg not available'));
-  const ff = spawn(bin, ['-i', 'pipe:0', '-ar', '16000', '-ac', '1', '-f', 'wav', 'pipe:1']);
-  const out: Buffer[] = [];
-  const errs: Buffer[] = [];
-  ff.stdout.on('data', (d: Buffer) => out.push(d));
-  ff.stderr.on('data', (d: Buffer) => errs.push(d));
-  ff.on('error', reject);
-  ff.on('close', (code: number) => (code === 0 && out.length)
-    ? resolve(Buffer.concat(out))
-    : reject(new Error('ffmpeg wav failed: ' + Buffer.concat(errs).toString().slice(-200))));
-  ff.stdin.on('error', () => { /* ignore EPIPE */ });
-  ff.stdin.write(input);
-  ff.stdin.end();
-});
+// Reply pacing ("human" delays). ENGINE_DELAY_SCALE=0 removes them (tests / harness only).
+const DELAY_SCALE = Number.isFinite(Number(process.env.ENGINE_DELAY_SCALE)) && process.env.ENGINE_DELAY_SCALE !== undefined && process.env.ENGINE_DELAY_SCALE !== ''
+  ? Number(process.env.ENGINE_DELAY_SCALE) : 1;
+const humanDelay = (ms: number) => new Promise(r => setTimeout(r, Math.max(0, ms * DELAY_SCALE)));
 
 export class WhatsAppEngine {
   private userId: string;
@@ -102,6 +72,10 @@ export class WhatsAppEngine {
   private generation = 0;
   private pairingPhone: string | null = null;
   private pairingRequested = false;
+  // Integration API: events the session's integration webhook subscribes to (set by SessionService)
+  private integrationEventsProvider: () => string[] = () => [];
+  private negativeStreak = new Map<string, number>();   // chat → consecutive negative messages
+  private lastHandoffAt = new Map<string, number>();    // chat → last hand-off (ms)
 
   /**
    * Engine events (consumed by SessionService for the integration API):
@@ -444,379 +418,11 @@ export class WhatsAppEngine {
         this.touch();
 
         if (type === 'notify' || type === 'append') {
-          const contactsToUpdate = [];
+          const contactsToUpdate: any[] = [];
           for (const msg of messages) {
-            let remoteJid = msg.key.remoteJid;
-            console.log(`[Engine] Incoming msg from ${remoteJid}, fromMe: ${msg.key.fromMe}`);
-
-            const m = msg.message;
-            const messageContent = m?.ephemeralMessage?.message || m?.viewOnceMessage?.message || m?.viewOnceMessageV2?.message || m;
-            let textContent = (messageContent?.conversation || messageContent?.extendedTextMessage?.text || messageContent?.imageMessage?.caption || '').trim();
-            const lowerText = textContent.toLowerCase();
-            const hasMedia = !!(messageContent?.imageMessage || messageContent?.videoMessage || messageContent?.audioMessage || messageContent?.documentMessage);
-
-            // --- v14/v15/v16: Auto Signal Repair for Decryption Issues ---
-            // If the message is ciphertext (Type 1), we can't read it. We must reset the session.
-            const isCiphertext = !!msg.messageStubType || (!msg.message && !msg.key.fromMe && !m?.protocolMessage && !m?.senderKeyDistributionMessage);
-
-            if (isCiphertext) {
-              console.warn(`[Engine] [v19] Decryption failure from ${remoteJid}. Letting Baileys internal retry handle it natively.`);
-              continue; // Skip only this broken message, keep processing the rest of the batch
-            }
-
-            const isUnmuteCommand = ['#bot', '#unmute', '!bot', '/bot', 'unmute', '#تفعيل'].includes(lowerText);
-            const isFixCommand = ['#fix', '#اصلاح', '#repair', 'تصليح'].includes(lowerText);
-
-            if (isFixCommand) {
-              console.log(`[Engine] Manual Repair requested for ${remoteJid}`);
-              try {
-                // Baileys v7 exposes deleteSession(jids); older builds had clearSession(jid)
-                const repo = this.sock?.signalRepository;
-                if (repo?.deleteSession || repo?.clearSession) {
-                  if (repo.deleteSession) await repo.deleteSession([remoteJid]);
-                  else await repo.clearSession(remoteJid);
-                  await this.send(remoteJid, 'text', '✅ تم إصلاح التشفير لهذا الرقم. يرجى المحاولة مرة أخرى.');
-                }
-              } catch (e) {
-                console.error('[Engine] Manual Fix failed:', e);
-              }
-              return;
-            }
-
-            // --- Global System Commands (#bot) ---
-            if (isUnmuteCommand) {
-              console.log(`[Engine] SYSTEM COMMAND detected (fromMe: ${msg.key.fromMe}): UNMUTE for ${remoteJid}`);
-              try {
-                await storage.deleteItem('muted_chats', { sessionId: this.sessionId, chatId: remoteJid });
-                // Optional: Notify on successful unmute (Only once)
-                // if (!msg.key.fromMe) await this.sock.sendMessage(remoteJid, { text: "🤖 Bot Re-enabled!" });
-              } catch (err) {
-                console.error('[Engine] Failed to unmute chat:', err);
-              }
-              // If it's a command, we don't want to trigger auto-replies or takeover
-              continue;
-            }
-
-            if (msg.key.fromMe) {
-              // Ignore bot's own messages (Auto-Replies) to prevent triggering Human Takeover
-              if (msg.key.id && this.sentMessageIds.has(msg.key.id)) {
-                continue;
-              }
-
-              // --- Human Takeover Logic (Muting) ---
-              // If user replies manually, mute the bot for this chat
-              const msgTimestamp = msg.messageTimestamp;
-              const now = Math.floor(Date.now() / 1000);
-              const isStale = msgTimestamp && (now - Number(msgTimestamp) > 60);
-
-              if (remoteJid && !remoteJid.includes('@broadcast') && !remoteJid.includes('@g.us') && !isStale && type !== 'append') {
-                // Ignore protocol/system messages
-                if (m?.protocolMessage || m?.senderKeyDistributionMessage || m?.peerDataOperationRequestMessage) continue;
-
-                // Only proceed if there's actual content (already checked isUnmuteCommand above)
-                if (!textContent && !hasMedia) continue;
-
-                const muteUntil = new Date(Date.now() + HUMAN_TAKEOVER_MINUTES * 60 * 1000);
-                console.log(`[Human Takeover] MANUAL REPLY detected. Pausing bot for ${remoteJid} for ${HUMAN_TAKEOVER_MINUTES} min (until ${muteUntil.toISOString()}).`);
-                try {
-                  await storage.saveItem('muted_chats', {
-                    sessionId: this.sessionId,
-                    chatId: remoteJid,
-                    mutedUntil: muteUntil
-                  });
-                } catch (err) {
-                  console.error('[Human Takeover] Failed to mute chat:', err);
-                }
-              } else if (isStale) {
-                console.log(`[Human Takeover] Ignored stale manual reply from ${remoteJid} (Age: ${now - Number(msgTimestamp)}s)`);
-              }
-              continue;
-            }
-
-            // Allow @s.whatsapp.net AND @lid (Lightning IDs)
-            if (!remoteJid || remoteJid.includes('@broadcast') || (!remoteJid.includes('@s.whatsapp.net') && !remoteJid.includes('@lid'))) continue;
-
-            const pushName = msg.pushName;
-
-            // --- Speech-to-Text: transcribe incoming voice notes so the bot understands them ---
-            if (!textContent && messageContent?.audioMessage) {
-              const transcript = await this.transcribeAudio(msg);
-              if (transcript) {
-                textContent = transcript;
-                console.log(`[STT] Voice note from ${remoteJid} → "${transcript.slice(0, 80)}"`);
-              }
-            }
-
-            // --- Integration API event (signed webhook dispatched by SessionService) ---
-            if (type === 'notify') {
-              const inType = detectIncomingType(messageContent);
-              if (inType !== 'unknown' || textContent) {
-                const alt = (msg.key as any)?.remoteJidAlt || (msg.key as any)?.senderPn;
-                const fromNumber = (alt && String(alt).includes('@s.whatsapp.net'))
-                  ? String(alt).split('@')[0].replace(/\D/g, '')
-                  : (remoteJid.includes('@s.whatsapp.net') ? remoteJid.split('@')[0].replace(/\D/g, '') : remoteJid.split('@')[0]);
-                try {
-                  this.events.emit('message.in', {
-                    messageId: msg.key.id,
-                    from: fromNumber,
-                    jid: remoteJid,
-                    pushName: pushName || null,
-                    type: inType,
-                    text: textContent || '',
-                    timestamp: new Date((Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000)) * 1000)
-                  });
-                } catch (e) { console.error('[Engine] message.in listener error:', e); }
-              }
-            }
-
-            // --- Webhook Trigger (n8n & Multiple) ---
-            try {
-              const session = await storage.getItem('sessions', { id: this.sessionId });
-
-              // Collect all unique URLs
-              const targets = new Set<string>();
-
-              // 1. Legacy Single
-              if (session?.webhookUrl) targets.add(session.webhookUrl);
-
-              // 2. Legacy Array
-              if (session?.webhookUrls && Array.isArray(session.webhookUrls)) {
-                session.webhookUrls.forEach((url: string) => {
-                  if (url && typeof url === 'string') targets.add(url);
-                });
-              }
-
-              // 3. New Named Webhooks
-              if (session?.webhooks && Array.isArray(session.webhooks)) {
-                session.webhooks.forEach((w: any) => {
-                  if (w.url && typeof w.url === 'string') targets.add(w.url);
-                });
-              }
-
-              if (targets.size > 0) {
-                console.log(`[Webhook] Reforwarding message from ${remoteJid} to ${targets.size} endpoints.`);
-
-                // Determine message type and content
-                let msgType = 'text';
-                let msgContent = '';
-
-                if (msg.message?.conversation) {
-                  msgContent = msg.message.conversation;
-                } else if (msg.message?.extendedTextMessage?.text) {
-                  msgContent = msg.message.extendedTextMessage.text;
-                } else if (msg.message?.imageMessage) {
-                  msgType = 'image';
-                  msgContent = '[Image]'; // We could potentially download and upload, or just notify
-                } else if (msg.message?.videoMessage) {
-                  msgType = 'video';
-                  msgContent = '[Video]';
-                } else if (msg.message?.audioMessage) {
-                  msgType = 'audio';
-                  msgContent = '[Audio]';
-                } else if (msg.message?.documentMessage) {
-                  msgType = 'document';
-                  msgContent = '[Document]';
-                }
-
-                // v21: Clean extraction for both JID and LID to avoid @suffixes in webhooks
-                const cleanFrom = remoteJid.split('@')[0];
-
-                const payload = {
-                  event: 'message.received',
-                  session_id: this.sessionId,
-                  from: cleanFrom,
-                  pushName: pushName,
-                  type: msgType,
-                  content: msgContent,
-                  timestamp: msg.messageTimestamp,
-                  full_message: msg
-                };
-
-                // Dispatch to all targets (Fire and Forget)
-                const promises = Array.from(targets).map(url =>
-                  fetch(url, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
-                  }).catch(err => console.error(`[Webhook] Failed to send to ${url}:`, err.message))
-                );
-
-                // We don't await all to avoid blocking, but maybe we should await Promise.allSettled slightly?
-                // The original code didn't await. Let's keep it async.
-              }
-            } catch (whErr) {
-              console.error('[Webhook] Error:', whErr);
-            }
-
-            // --- Auto Reply: AI + Knowledge (primary), keyword rules (legacy fallback) ---
-            try {
-              const sessionState = await storage.getItem('sessions', { id: this.sessionId });
-              const replyDisabled = !!(sessionState && sessionState.autoReplyEnabled === false);
-              const saveConvos = !(sessionState && sessionState.saveConversations === false);
-
-              // Human takeover: muted only while within the takeover window; auto-resume after it elapses.
-              let isMuted = false;
-              const muteRec = await storage.getItem('muted_chats', { sessionId: this.sessionId, chatId: remoteJid });
-              if (muteRec) {
-                const until = muteRec.mutedUntil
-                  ? new Date(muteRec.mutedUntil).getTime()
-                  : new Date(muteRec.createdAt || 0).getTime() + HUMAN_TAKEOVER_MINUTES * 60 * 1000;
-                if (Date.now() < until) {
-                  isMuted = true;
-                } else {
-                  await storage.deleteItem('muted_chats', { sessionId: this.sessionId, chatId: remoteJid });
-                  console.log(`[Human Takeover] Auto-resumed ${remoteJid} (takeover window elapsed).`);
-                }
-              }
-
-              if (textContent) {
-                // Resolve the per-session AI agent and build memory BEFORE logging the
-                // current turn, so the prompt history doesn't duplicate it.
-                const agent = await this.getSessionAgent();
-                const chatCfg = await storage.getItem('chat_settings', { sessionId: this.sessionId, remoteJid });
-                const aiBlocked = !!(chatCfg && chatCfg.aiDisabled);
-                const aiActive = !!(agent && agent.isActive) && !aiBlocked;
-                const history = (aiActive && saveConvos) ? await this.buildHistory(remoteJid) : [];
-
-                // Resolve the customer's real phone number: for @lid chats it comes from key.remoteJidAlt
-                // (Baileys v7; v6 called it senderPn), for normal chats it's the JID itself.
-                // Stored so campaigns get the real mobile, not the LID.
-                const altJid = (msg.key as any)?.remoteJidAlt || (msg.key as any)?.senderPn;
-                const senderPn = altJid && altJid.includes('@s.whatsapp.net') ? altJid as string : undefined;
-                const senderNumber = senderPn
-                    ? senderPn.split('@')[0].replace(/\D/g, '')
-                    : (remoteJid.includes('@s.whatsapp.net') ? remoteJid.split('@')[0].replace(/\D/g, '') : '');
-
-                // Record the inbound message (skipped if saving is disabled for this session)
-                if (saveConvos) await this.logChat(remoteJid, 'user', textContent, pushName, 'manual', senderNumber, msg.key.id, detectIncomingType(messageContent));
-
-                if (replyDisabled) {
-                  console.log(`[Reply] SKIP ${remoteJid}: auto-reply is OFF for this session (master switch "التشغيل العام").`);
-                } else if (isMuted) {
-                  console.log(`[Reply] SKIP ${remoteJid}: human takeover active — bot paused, auto-resumes within ${HUMAN_TAKEOVER_MINUTES} min (or send #bot).`);
-                } else if (aiBlocked) {
-                  console.log(`[Reply] SKIP ${remoteJid}: AI disabled for this customer (per-chat setting).`);
-                } else if (aiActive) {
-                  // 1) AI Agent: voice answer fast-path → otherwise text via knowledge base + memory
-                  try {
-                    const richEntry = this.matchRichEntry(agent, textContent);
-                    if (richEntry) {
-                      await this.sendRichAnswer(remoteJid, richEntry, msg, saveConvos);
-                    } else {
-                    let agentForReply: any = (chatCfg && chatCfg.customPrompt)
-                      ? { ...(agent as any), systemPrompt: `${(agent as any).systemPrompt || ''}\n\nتعليمات خاصة لهذا العميل تحديداً (لها الأولوية):\n${chatCfg.customPrompt}` }
-                      : agent;
-
-                    // Human-handoff: if a supervisor phone is set, let the AI request escalation via a token
-                    const sessionRec = await storage.getItem('sessions', { id: this.sessionId });
-                    const supervisorPhone = (sessionRec?.supervisorPhone || '').replace(/\D/g, '');
-                    if (supervisorPhone) {
-                      agentForReply = { ...(agentForReply as any), systemPrompt: `${(agentForReply as any).systemPrompt || ''}\n\n[تعليمات التصعيد] إذا طلب العميل التحدث مع موظف/إنسان، أو كان غاضباً أو لديه شكوى لا تستطيع حلّها، أو واجه مشكلة تتطلب تدخلاً بشرياً، فأضِف الوسم [HUMAN_TAKEOVER] في نهاية ردّك. سيُحذف الوسم تلقائياً قبل الإرسال للعميل وسيتم إشعار المسؤول.` };
-                    }
-
-                    let aiReply = await getAIResponse(agentForReply as any, textContent, history);
-                    let needsHuman = false;
-                    if (aiReply && /\[HUMAN[_\s-]?TAKEOVER\]/i.test(aiReply)) {
-                      needsHuman = true;
-                      aiReply = aiReply.replace(/\[HUMAN[_\s-]?TAKEOVER\]/ig, '').trim();
-                      if (!aiReply) aiReply = 'تم تحويل محادثتك إلى أحد ممثلي خدمة العملاء، وسيتم التواصل معك في أقرب وقت. شكراً لتفهمك 🙏';
-                    }
-                    if (aiReply) {
-                      await new Promise(r => setTimeout(r, 800 + Math.random() * 1500));
-                      await this.sock.sendPresenceUpdate('composing', remoteJid);
-                      await new Promise(r => setTimeout(r, Math.min(6000, 1500 + aiReply.length * 25)));
-                      await this.sock.sendPresenceUpdate('paused', remoteJid);
-                      const aiSent = await this.sock.sendMessage(remoteJid, { text: aiReply }, { quoted: msg });
-                      if (aiSent?.key?.id) {
-                        this.sentMessageIds.add(aiSent.key.id);
-                        sentMessagesCache.set(aiSent.key.id, aiSent);
-                        setTimeout(() => this.sentMessageIds.delete(aiSent.key.id!), 15000);
-                      }
-                      if (saveConvos) await this.logChat(remoteJid, 'assistant', aiReply, undefined, 'ai');
-                      console.log(`[AI] Sent AI response to ${remoteJid}`);
-
-                      // Escalation: notify the supervisor on WhatsApp + pause the bot for this chat
-                      if (needsHuman && supervisorPhone) {
-                        await this.notifySupervisor(supervisorPhone, sessionRec, remoteJid, pushName, textContent);
-                        try {
-                          await storage.saveItem('muted_chats', { sessionId: this.sessionId, chatId: remoteJid, mutedUntil: new Date(Date.now() + HUMAN_TAKEOVER_MINUTES * 60 * 1000) });
-                        } catch { /* ignore */ }
-                      }
-                    } else {
-                      console.warn(`[Reply] NO REPLY ${remoteJid}: AI returned nothing — check GROQ_API_KEY / Groq rate limits.`);
-                    }
-                    }
-                  } catch (aiErr) {
-                    console.error('[AI] Error generating AI reply:', aiErr);
-                  }
-                } else {
-                  // 2) Legacy keyword auto-reply (only when no active AI agent)
-                  const matchedRule = await AutoReplyService.getResponse(this.userId, textContent, this.sessionId);
-                  if (matchedRule) {
-                    console.log(`[AutoReply] Keyword match: ${matchedRule._id} | ${matchedRule.replyType || 'text'}`);
-                    const isAudio = matchedRule.replyType === 'audio';
-                    const presenceType = isAudio ? 'recording' : 'composing';
-                    await new Promise(r => setTimeout(r, 1000 + Math.random() * 2000));
-                    await this.sock.sendPresenceUpdate(presenceType, remoteJid);
-                    const humanDelay = isAudio ? 4000 : Math.min(8000, 3000 + (matchedRule.response.length * 50));
-                    await new Promise(r => setTimeout(r, humanDelay));
-                    await this.sock.sendPresenceUpdate('paused', remoteJid);
-
-                    const responseText = matchedRule.response;
-                    try {
-                      let sentMsg;
-                      if (matchedRule.replyType === 'image' && matchedRule.mediaUrl) {
-                        sentMsg = await this.sock.sendMessage(remoteJid, { image: { url: matchedRule.mediaUrl }, caption: responseText }, { quoted: msg });
-                      } else if (matchedRule.replyType === 'video' && matchedRule.mediaUrl) {
-                        sentMsg = await this.sock.sendMessage(remoteJid, { video: { url: matchedRule.mediaUrl }, caption: responseText }, { quoted: msg });
-                      } else if (matchedRule.replyType === 'document' && matchedRule.mediaUrl) {
-                        sentMsg = await this.sock.sendMessage(remoteJid, { document: { url: matchedRule.mediaUrl }, mimetype: 'application/pdf', fileName: matchedRule.fileName || 'file.pdf', caption: responseText }, { quoted: msg });
-                      } else if (matchedRule.replyType === 'audio' && matchedRule.mediaUrl) {
-                        sentMsg = await this.sock.sendMessage(remoteJid, { audio: { url: matchedRule.mediaUrl }, ptt: true }, { quoted: msg });
-                      } else {
-                        sentMsg = await this.sock.sendMessage(remoteJid, { text: responseText }, { quoted: msg });
-                      }
-
-                      if (sentMsg?.key?.id) {
-                        this.sentMessageIds.add(sentMsg.key.id);
-                        sentMessagesCache.set(sentMsg.key.id, sentMsg);
-                        try {
-                          await Message.create({
-                            sessionId: this.sessionId,
-                            remoteJid: remoteJid,
-                            fromMe: true,
-                            id: sentMsg.key.id,
-                            content: JSON.stringify(sentMsg.message, BufferJSON.replacer),
-                            timestamp: Math.floor(Date.now() / 1000)
-                          });
-                        } catch (dbErr) {
-                          console.error('[Engine] Failed to persist auto-reply for retry:', dbErr);
-                        }
-                        setTimeout(() => this.sentMessageIds.delete(sentMsg.key.id!), 15000);
-                      }
-                      if (saveConvos) await this.logChat(remoteJid, 'assistant', responseText || `[${matchedRule.replyType || 'text'}]`, undefined, 'keyword');
-                      console.log(`[AutoReply] Sent ${matchedRule.replyType || 'text'} response.`);
-                    } catch (sendErr) {
-                      console.error('[AutoReply] Failed to send response:', sendErr);
-                      await this.sock.sendMessage(remoteJid, { text: `[Error sending media] ${responseText}` }, { quoted: msg });
-                    }
-                  } else {
-                    console.log(`[Reply] NO REPLY ${remoteJid}: no active AI agent for this session and no keyword rule matched.`);
-                  }
-                }
-              }
-            } catch (err) {
-              console.error('[AutoReply] Error processing message:', err);
-            }
-            // ------------------------
-
-            contactsToUpdate.push({
-              sessionId: this.sessionId,
-              id: remoteJid,
-              notify: pushName,
-              name: undefined, // Never overwrite name from a message upsert
-              hasMessaged: true
-            });
+            const r = await this.processMessage(msg, type);
+            if (r === 'stop') return; // '#fix' ends the batch (legacy behaviour)
+            if (r) contactsToUpdate.push(r);
           }
 
           if (contactsToUpdate.length > 0) {
@@ -920,6 +526,582 @@ export class WhatsAppEngine {
     }
   }
 
+  /** Events the session's integration webhook subscribes to (set by SessionService; [] = no integration). */
+  public setIntegrationProvider(fn: () => string[]) {
+    this.integrationEventsProvider = fn;
+  }
+
+  private integrationWants(event?: string): boolean {
+    let evs: string[] = [];
+    try { evs = this.integrationEventsProvider() || []; } catch { evs = []; }
+    return event ? evs.includes(event) : evs.length > 0;
+  }
+
+  /** Download the bytes of a received (or own) media message. Overridable in tests. */
+  public async downloadMedia(msg: any): Promise<Buffer | null> {
+    const buf = await downloadMediaMessage(
+      msg, 'buffer', {},
+      { logger: P({ level: 'silent' }) as any, reuploadRequest: this.sock?.updateMediaMessage }
+    ) as Buffer;
+    return buf && buf.length ? buf : null;
+  }
+
+  /** Download + store the media of a message for the integration API (metadata only when over the cap). */
+  private async captureMedia(msg: any, mc: any, kind: string, direction: 'in' | 'out'): Promise<MediaDescriptor | null> {
+    const node = kind === 'document'
+      ? (mc?.documentMessage || mc?.documentWithCaptionMessage?.message?.documentMessage)
+      : mc?.[`${kind}Message`];
+    if (!node) return null;
+    const mimeType = String(node.mimetype || 'application/octet-stream');
+    const fileName = node.fileName || (kind === 'document' ? defaultFileName(mimeType) : null);
+    const durationSec = node.seconds ? Number(node.seconds) : undefined;
+    const ptt = kind === 'audio' ? !!node.ptt : undefined;
+    const caption = node.caption ? String(node.caption) : undefined;
+    const declared = Number(node.fileLength || 0);
+    const base: MediaDescriptor = { mediaId: null, mimeType, fileName, size: declared, ...(durationSec ? { durationSec } : {}), ...(ptt ? { ptt } : {}), ...(caption ? { caption } : {}) };
+    if (declared > MEDIA_MAX_BYTES) return { ...base, tooLarge: true };
+    try {
+      const buf = await this.downloadMedia(msg);
+      if (!buf) return base;
+      const stored = await saveMedia(this.sessionId, buf, { mimeType, fileName, durationSec, ptt, direction, messageId: msg?.key?.id });
+      return { ...stored, ...(caption ? { caption } : {}) };
+    } catch (e: any) {
+      console.error(`[Media] capture failed for ${msg?.key?.id}:`, e?.message || e);
+      return base;
+    }
+  }
+
+  /** Real phone number for a chat JID (LID chats use the alt JID when WhatsApp provides it). */
+  private numberFor(jid: string, msgKey?: any): string {
+    const alt = msgKey?.remoteJidAlt || msgKey?.senderPn;
+    if (alt && String(alt).includes('@s.whatsapp.net')) return String(alt).split('@')[0].replace(/\D/g, '');
+    return jid.includes('@s.whatsapp.net') ? jid.split('@')[0].replace(/\D/g, '') : jid.split('@')[0];
+  }
+
+  /** Emit `message.out` (integration) for something the device sent outside POST /devices/:id/messages. */
+  private emitOut(p: { messageId?: string | null; jid: string; to?: string; type: string; text?: string; media?: MediaDescriptor | null; source: string }) {
+    if (!p.messageId || !this.integrationWants('message.out')) return;
+    try {
+      this.events.emit('message.out', {
+        messageId: p.messageId,
+        to: p.to || this.numberFor(p.jid),
+        jid: p.jid,
+        type: p.type,
+        text: p.text || '',
+        ...(p.media ? { media: p.media } : {}),
+        source: p.source,
+        timestamp: new Date()
+      });
+    } catch (e) { console.error('[Engine] message.out listener error:', e); }
+  }
+
+  private trackSent(sent: any) {
+    if (sent?.key?.id) {
+      this.sentMessageIds.add(sent.key.id);
+      sentMessagesCache.set(sent.key.id, sent);
+      setTimeout(() => this.sentMessageIds.delete(sent.key.id!), 15000);
+    }
+  }
+
+  /**
+   * Handle ONE message of a messages.upsert batch.
+   * Returns a contact row to upsert, null to skip, or 'stop' to end the batch (legacy '#fix' behaviour).
+   */
+  public async processMessage(msg: any, type: string): Promise<any | 'stop' | null> {
+    const remoteJid = msg.key.remoteJid;
+    console.log(`[Engine] Incoming msg from ${remoteJid}, fromMe: ${msg.key.fromMe}`);
+
+    const m = msg.message;
+    const messageContent = m?.ephemeralMessage?.message || m?.viewOnceMessage?.message || m?.viewOnceMessageV2?.message || m;
+    let textContent = (messageContent?.conversation || messageContent?.extendedTextMessage?.text || messageContent?.imageMessage?.caption
+      || messageContent?.videoMessage?.caption || messageContent?.documentMessage?.caption
+      || messageContent?.documentWithCaptionMessage?.message?.documentMessage?.caption || '').trim();
+    const lowerText = textContent.toLowerCase();
+    const hasMedia = !!(messageContent?.imageMessage || messageContent?.videoMessage || messageContent?.audioMessage || messageContent?.documentMessage);
+
+    // --- v14/v15/v16: Auto Signal Repair for Decryption Issues ---
+    // If the message is ciphertext (Type 1), we can't read it. We must reset the session.
+    const isCiphertext = !!msg.messageStubType || (!msg.message && !msg.key.fromMe && !m?.protocolMessage && !m?.senderKeyDistributionMessage);
+
+    if (isCiphertext) {
+      console.warn(`[Engine] [v19] Decryption failure from ${remoteJid}. Letting Baileys internal retry handle it natively.`);
+      return null; // Skip only this broken message, keep processing the rest of the batch
+    }
+
+    const isUnmuteCommand = ['#bot', '#unmute', '!bot', '/bot', 'unmute', '#تفعيل'].includes(lowerText);
+    const isFixCommand = ['#fix', '#اصلاح', '#repair', 'تصليح'].includes(lowerText);
+
+    if (isFixCommand) {
+      console.log(`[Engine] Manual Repair requested for ${remoteJid}`);
+      try {
+        // Baileys v7 exposes deleteSession(jids); older builds had clearSession(jid)
+        const repo = this.sock?.signalRepository;
+        if (repo?.deleteSession || repo?.clearSession) {
+          if (repo.deleteSession) await repo.deleteSession([remoteJid]);
+          else await repo.clearSession(remoteJid);
+          await this.send(remoteJid, 'text', '✅ تم إصلاح التشفير لهذا الرقم. يرجى المحاولة مرة أخرى.', undefined, undefined, { source: 'system' });
+        }
+      } catch (e) {
+        console.error('[Engine] Manual Fix failed:', e);
+      }
+      return 'stop';
+    }
+
+    // --- Global System Commands (#bot) ---
+    if (isUnmuteCommand) {
+      console.log(`[Engine] SYSTEM COMMAND detected (fromMe: ${msg.key.fromMe}): UNMUTE for ${remoteJid}`);
+      try {
+        await storage.deleteItem('muted_chats', { sessionId: this.sessionId, chatId: remoteJid });
+        this.resetHandoff([remoteJid]);
+      } catch (err) {
+        console.error('[Engine] Failed to unmute chat:', err);
+      }
+      // If it's a command, we don't want to trigger auto-replies or takeover
+      return null;
+    }
+
+    if (msg.key.fromMe) {
+      // Ignore bot's own messages (Auto-Replies) to prevent triggering Human Takeover
+      if (msg.key.id && this.sentMessageIds.has(msg.key.id)) {
+        return null;
+      }
+
+      // --- Human Takeover Logic (Muting) ---
+      // If user replies manually, mute the bot for this chat
+      const msgTimestamp = msg.messageTimestamp;
+      const now = Math.floor(Date.now() / 1000);
+      const isStale = msgTimestamp && (now - Number(msgTimestamp) > 60);
+
+      if (remoteJid && !remoteJid.includes('@broadcast') && !remoteJid.includes('@g.us') && !isStale && type !== 'append') {
+        // Ignore protocol/system messages
+        if (m?.protocolMessage || m?.senderKeyDistributionMessage || m?.peerDataOperationRequestMessage) return null;
+
+        // Only proceed if there's actual content (already checked isUnmuteCommand above)
+        if (!textContent && !hasMedia) return null;
+
+        const muteUntil = new Date(Date.now() + HUMAN_TAKEOVER_MINUTES * 60 * 1000);
+        console.log(`[Human Takeover] MANUAL REPLY detected. Pausing bot for ${remoteJid} for ${HUMAN_TAKEOVER_MINUTES} min (until ${muteUntil.toISOString()}).`);
+        try {
+          // Never shorten a longer pause (e.g. an integration hand-off that lasts until resumed)
+          const cur = await storage.getItem('muted_chats', { sessionId: this.sessionId, chatId: remoteJid });
+          if (!(cur?.mutedUntil && new Date(cur.mutedUntil).getTime() > muteUntil.getTime())) {
+            await storage.saveItem('muted_chats', {
+              sessionId: this.sessionId,
+              chatId: remoteJid,
+              mutedUntil: muteUntil
+            });
+          }
+        } catch (err) {
+          console.error('[Human Takeover] Failed to mute chat:', err);
+        }
+
+        // Integration: a reply typed on the phone is part of the conversation (message.out source=phone)
+        if (type === 'notify' && this.integrationWants()) {
+          const kind = detectIncomingType(messageContent);
+          const media = ['image', 'video', 'audio', 'document', 'sticker'].includes(kind)
+            ? await this.captureMedia(msg, messageContent, kind, 'out') : null;
+          const to = this.numberFor(remoteJid, msg.key);
+          if (await this.shouldSaveConversations()) {
+            await this.logChat(remoteJid, 'assistant', textContent, undefined, 'phone', to, msg.key.id, kind, { media });
+          }
+          this.emitOut({ messageId: msg.key.id, jid: remoteJid, to, type: kind === 'unknown' ? 'text' : kind, text: textContent, media, source: 'phone' });
+        }
+      } else if (isStale) {
+        console.log(`[Human Takeover] Ignored stale manual reply from ${remoteJid} (Age: ${now - Number(msgTimestamp)}s)`);
+      }
+      return null;
+    }
+
+    // Allow @s.whatsapp.net AND @lid (Lightning IDs)
+    if (!remoteJid || remoteJid.includes('@broadcast') || (!remoteJid.includes('@s.whatsapp.net') && !remoteJid.includes('@lid'))) return null;
+
+    const pushName = msg.pushName;
+    const inType = detectIncomingType(messageContent);
+    const integ = this.integrationWants();
+
+    // --- Speech-to-Text: transcribe incoming voice notes so the bot understands them ---
+    let transcript: string | null = null;
+    if (!textContent && messageContent?.audioMessage) {
+      transcript = await this.transcribeAudio(msg);
+      if (transcript) {
+        textContent = transcript;
+        console.log(`[STT] Voice note from ${remoteJid} → "${transcript.slice(0, 80)}"`);
+      }
+    }
+
+    // Resolve the customer's real phone number: for @lid chats it comes from key.remoteJidAlt
+    // (Baileys v7; v6 called it senderPn), for normal chats it's the JID itself.
+    // Stored so campaigns get the real mobile, not the LID.
+    const altJid = (msg.key as any)?.remoteJidAlt || (msg.key as any)?.senderPn;
+    const senderPn = altJid && altJid.includes('@s.whatsapp.net') ? altJid as string : undefined;
+    const senderNumber = senderPn
+      ? senderPn.split('@')[0].replace(/\D/g, '')
+      : (remoteJid.includes('@s.whatsapp.net') ? remoteJid.split('@')[0].replace(/\D/g, '') : '');
+    const fromNumber = this.numberFor(remoteJid, msg.key);
+
+    // --- Integration: keep the media (≤ 16 MB, ≥ 7 days) so the customer system can show / play it ---
+    let media: MediaDescriptor | null = null;
+    if (integ && type === 'notify' && ['image', 'video', 'audio', 'document', 'sticker'].includes(inType)) {
+      media = await this.captureMedia(msg, messageContent, inType, 'in');
+    }
+
+    // --- Webhook Trigger (n8n & Multiple) ---
+    try {
+      const session = await storage.getItem('sessions', { id: this.sessionId });
+
+      // Collect all unique URLs
+      const targets = new Set<string>();
+
+      // 1. Legacy Single
+      if (session?.webhookUrl) targets.add(session.webhookUrl);
+
+      // 2. Legacy Array
+      if (session?.webhookUrls && Array.isArray(session.webhookUrls)) {
+        session.webhookUrls.forEach((url: string) => {
+          if (url && typeof url === 'string') targets.add(url);
+        });
+      }
+
+      // 3. New Named Webhooks
+      if (session?.webhooks && Array.isArray(session.webhooks)) {
+        session.webhooks.forEach((w: any) => {
+          if (w.url && typeof w.url === 'string') targets.add(w.url);
+        });
+      }
+
+      if (targets.size > 0) {
+        console.log(`[Webhook] Reforwarding message from ${remoteJid} to ${targets.size} endpoints.`);
+
+        // Determine message type and content
+        let msgType = 'text';
+        let msgContent = '';
+
+        if (msg.message?.conversation) {
+          msgContent = msg.message.conversation;
+        } else if (msg.message?.extendedTextMessage?.text) {
+          msgContent = msg.message.extendedTextMessage.text;
+        } else if (msg.message?.imageMessage) {
+          msgType = 'image';
+          msgContent = '[Image]'; // We could potentially download and upload, or just notify
+        } else if (msg.message?.videoMessage) {
+          msgType = 'video';
+          msgContent = '[Video]';
+        } else if (msg.message?.audioMessage) {
+          msgType = 'audio';
+          msgContent = '[Audio]';
+        } else if (msg.message?.documentMessage) {
+          msgType = 'document';
+          msgContent = '[Document]';
+        }
+
+        // v21: Clean extraction for both JID and LID to avoid @suffixes in webhooks
+        const cleanFrom = remoteJid.split('@')[0];
+
+        const payload = {
+          event: 'message.received',
+          session_id: this.sessionId,
+          from: cleanFrom,
+          pushName: pushName,
+          type: msgType,
+          content: msgContent,
+          timestamp: msg.messageTimestamp,
+          full_message: msg
+        };
+
+        // Dispatch to all targets (Fire and Forget)
+        Array.from(targets).map(url =>
+          fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          }).catch(err => console.error(`[Webhook] Failed to send to ${url}:`, err.message))
+        );
+      }
+    } catch (whErr) {
+      console.error('[Webhook] Error:', whErr);
+    }
+
+    // --- Auto Reply: AI + Knowledge (primary), keyword rules (legacy fallback) ---
+    let sentiment: Sentiment | null = null;
+    let aiHandled = false;
+    let handedOff = false;
+    try {
+      const sessionState = await storage.getItem('sessions', { id: this.sessionId });
+      const replyDisabled = !!(sessionState && sessionState.autoReplyEnabled === false);
+      const saveConvos = !(sessionState && sessionState.saveConversations === false);
+
+      // Human takeover: muted only while within the takeover window; auto-resume after it elapses.
+      let isMuted = false;
+      const muteRec = await storage.getItem('muted_chats', { sessionId: this.sessionId, chatId: remoteJid });
+      if (muteRec) {
+        const until = muteRec.mutedUntil
+          ? new Date(muteRec.mutedUntil).getTime()
+          : new Date(muteRec.createdAt || 0).getTime() + HUMAN_TAKEOVER_MINUTES * 60 * 1000;
+        if (Date.now() < until) {
+          isMuted = true;
+        } else {
+          await storage.deleteItem('muted_chats', { sessionId: this.sessionId, chatId: remoteJid });
+          console.log(`[Human Takeover] Auto-resumed ${remoteJid} (takeover window elapsed).`);
+        }
+      }
+
+      const agent = (textContent || (integ && media)) ? await this.getSessionAgent() : null;
+      const handoffActive = this.integrationWants('conversation.handoff') && !!agent && agent.handoffEnabled !== false;
+
+      // Integration: sentiment of the customer's text (one short JSON call; skipped without an AI key)
+      if (integ && textContent && type === 'notify' && (this.integrationWants('message.in') || handoffActive) && hasAIKey(agent)) {
+        try { sentiment = (await analyzeSentiment(agent, [textContent]))?.[0] || null; } catch { sentiment = null; }
+        const k = remoteJid;
+        if (sentiment?.label === 'negative') this.negativeStreak.set(k, (this.negativeStreak.get(k) || 0) + 1);
+        else if (sentiment) this.negativeStreak.delete(k);
+      }
+
+      if (!textContent && integ && media && saveConvos) {
+        // Media without text: still part of the conversation history the customer system reads
+        await this.logChat(remoteJid, 'user', '', pushName, 'manual', senderNumber, msg.key.id, inType, { media });
+      }
+
+      if (textContent) {
+        // Resolve the per-session AI agent and build memory BEFORE logging the
+        // current turn, so the prompt history doesn't duplicate it.
+        const chatCfg = await storage.getItem('chat_settings', { sessionId: this.sessionId, remoteJid });
+        const aiBlocked = !!(chatCfg && chatCfg.aiDisabled);
+        const aiActive = !!(agent && agent.isActive) && !aiBlocked;
+        const history = ((aiActive || handoffActive) && saveConvos) ? await this.buildHistory(remoteJid) : [];
+
+        // Record the inbound message (skipped if saving is disabled for this session)
+        if (saveConvos) await this.logChat(remoteJid, 'user', textContent, pushName, 'manual', senderNumber, msg.key.id, inType,
+          { media, transcript: transcript || undefined, sentiment });
+
+        const negLimit = Number(agent?.negativeHandoffAfter) || 0;
+        const negativeTrigger = handoffActive && aiActive && negLimit > 0 && (this.negativeStreak.get(remoteJid) || 0) >= negLimit;
+
+        if (replyDisabled) {
+          console.log(`[Reply] SKIP ${remoteJid}: auto-reply is OFF for this session (master switch "التشغيل العام").`);
+        } else if (isMuted) {
+          console.log(`[Reply] SKIP ${remoteJid}: human takeover active — bot paused (until resumed / takeover window).`);
+        } else if (aiBlocked) {
+          console.log(`[Reply] SKIP ${remoteJid}: AI disabled for this customer (per-chat setting).`);
+        } else if (negativeTrigger) {
+          // Auto hand-off: the customer was negative N times in a row
+          await this.sendHoldingReply(remoteJid, msg, agent, saveConvos, fromNumber);
+          aiHandled = true;
+          handedOff = await this.handoff({ remoteJid, number: fromNumber, pushName, agent, history, lastMessage: textContent, sentiment, category: 'complaint', reason: 'negative_sentiment' });
+        } else if (aiActive) {
+          // 1) AI Agent: voice answer fast-path → otherwise text via knowledge base + memory
+          try {
+            const richEntry = this.matchRichEntry(agent, textContent);
+            if (richEntry) {
+              await this.sendRichAnswer(remoteJid, richEntry, msg, saveConvos);
+              aiHandled = true;
+            } else {
+              let agentForReply: any = (chatCfg && chatCfg.customPrompt)
+                ? { ...(agent as any), systemPrompt: `${(agent as any).systemPrompt || ''}\n\nتعليمات خاصة لهذا العميل تحديداً (لها الأولوية):\n${chatCfg.customPrompt}` }
+                : agent;
+
+              // Human-handoff: let the AI request escalation via a token when a supervisor phone is set
+              // and/or the integration webhook subscribes to conversation.handoff
+              const sessionRec = await storage.getItem('sessions', { id: this.sessionId });
+              const supervisorPhone = (sessionRec?.supervisorPhone || '').replace(/\D/g, '');
+              if (handoffActive) {
+                agentForReply = { ...(agentForReply as any), systemPrompt: `${(agentForReply as any).systemPrompt || ''}\n\n${HANDOFF_INSTRUCTION}` };
+              } else if (supervisorPhone) {
+                agentForReply = { ...(agentForReply as any), systemPrompt: `${(agentForReply as any).systemPrompt || ''}\n\n[تعليمات التصعيد] إذا طلب العميل التحدث مع موظف/إنسان، أو كان غاضباً أو لديه شكوى لا تستطيع حلّها، أو واجه مشكلة تتطلب تدخلاً بشرياً، فأضِف الوسم [HUMAN_TAKEOVER] في نهاية ردّك. سيُحذف الوسم تلقائياً قبل الإرسال للعميل وسيتم إشعار المسؤول.` };
+              }
+
+              let aiReply = await getAIResponse(agentForReply as any, textContent, history);
+              let needsHuman = false;
+              let category = 'support';
+              if (aiReply && HANDOFF_TAG_RE.test(aiReply)) {
+                needsHuman = true;
+                category = parseHandoffCategory(aiReply);
+                aiReply = stripHandoffTags(aiReply);
+                if (handoffActive) aiReply = holdingText(agent);
+                else if (!aiReply) aiReply = 'تم تحويل محادثتك إلى أحد ممثلي خدمة العملاء، وسيتم التواصل معك في أقرب وقت. شكراً لتفهمك 🙏';
+              }
+              if (aiReply) {
+                await humanDelay(800 + Math.random() * 1500);
+                await this.sock.sendPresenceUpdate('composing', remoteJid);
+                await humanDelay(Math.min(6000, 1500 + aiReply.length * 25));
+                await this.sock.sendPresenceUpdate('paused', remoteJid);
+                const aiSent = await this.sock.sendMessage(remoteJid, { text: aiReply }, { quoted: msg });
+                this.trackSent(aiSent);
+                if (saveConvos) await this.logChat(remoteJid, 'assistant', aiReply, undefined, 'ai', fromNumber, aiSent?.key?.id, 'text');
+                this.emitOut({ messageId: aiSent?.key?.id, jid: remoteJid, to: fromNumber, type: 'text', text: aiReply, source: 'ai' });
+                aiHandled = true;
+                console.log(`[AI] Sent AI response to ${remoteJid}`);
+
+                if (needsHuman && handoffActive) {
+                  const reason = category === 'complaint' ? 'complaint'
+                    : (category === 'change_request' || HUMAN_REQUEST_RE.test(textContent)) ? 'customer_request' : 'ai_cannot_answer';
+                  handedOff = await this.handoff({ remoteJid, number: fromNumber, pushName, agent, history, lastMessage: textContent, sentiment, category, reason });
+                }
+                // Escalation: notify the supervisor on WhatsApp + pause the bot for this chat
+                if (needsHuman && supervisorPhone) {
+                  await this.notifySupervisor(supervisorPhone, sessionRec, remoteJid, pushName, textContent);
+                  if (!handedOff) {
+                    try {
+                      await storage.saveItem('muted_chats', { sessionId: this.sessionId, chatId: remoteJid, mutedUntil: new Date(Date.now() + HUMAN_TAKEOVER_MINUTES * 60 * 1000) });
+                    } catch { /* ignore */ }
+                  }
+                }
+              } else {
+                console.warn(`[Reply] NO REPLY ${remoteJid}: AI returned nothing — check GROQ_API_KEY / Groq rate limits.`);
+              }
+            }
+          } catch (aiErr) {
+            console.error('[AI] Error generating AI reply:', aiErr);
+          }
+        } else {
+          // 2) Legacy keyword auto-reply (only when no active AI agent)
+          const matchedRule = await AutoReplyService.getResponse(this.userId, textContent, this.sessionId);
+          if (matchedRule) {
+            console.log(`[AutoReply] Keyword match: ${matchedRule._id} | ${matchedRule.replyType || 'text'}`);
+            const isAudio = matchedRule.replyType === 'audio';
+            const presenceType = isAudio ? 'recording' : 'composing';
+            await humanDelay(1000 + Math.random() * 2000);
+            await this.sock.sendPresenceUpdate(presenceType, remoteJid);
+            const typingDelay = isAudio ? 4000 : Math.min(8000, 3000 + (matchedRule.response.length * 50));
+            await humanDelay(typingDelay);
+            await this.sock.sendPresenceUpdate('paused', remoteJid);
+
+            const responseText = matchedRule.response;
+            try {
+              let sentMsg;
+              if (matchedRule.replyType === 'image' && matchedRule.mediaUrl) {
+                sentMsg = await this.sock.sendMessage(remoteJid, { image: { url: matchedRule.mediaUrl }, caption: responseText }, { quoted: msg });
+              } else if (matchedRule.replyType === 'video' && matchedRule.mediaUrl) {
+                sentMsg = await this.sock.sendMessage(remoteJid, { video: { url: matchedRule.mediaUrl }, caption: responseText }, { quoted: msg });
+              } else if (matchedRule.replyType === 'document' && matchedRule.mediaUrl) {
+                sentMsg = await this.sock.sendMessage(remoteJid, { document: { url: matchedRule.mediaUrl }, mimetype: 'application/pdf', fileName: matchedRule.fileName || 'file.pdf', caption: responseText }, { quoted: msg });
+              } else if (matchedRule.replyType === 'audio' && matchedRule.mediaUrl) {
+                sentMsg = await this.sock.sendMessage(remoteJid, { audio: { url: matchedRule.mediaUrl }, ptt: true }, { quoted: msg });
+              } else {
+                sentMsg = await this.sock.sendMessage(remoteJid, { text: responseText }, { quoted: msg });
+              }
+
+              if (sentMsg?.key?.id) {
+                this.sentMessageIds.add(sentMsg.key.id);
+                sentMessagesCache.set(sentMsg.key.id, sentMsg);
+                try {
+                  await Message.create({
+                    sessionId: this.sessionId,
+                    remoteJid: remoteJid,
+                    fromMe: true,
+                    id: sentMsg.key.id,
+                    content: JSON.stringify(sentMsg.message, BufferJSON.replacer),
+                    timestamp: Math.floor(Date.now() / 1000)
+                  });
+                } catch (dbErr) {
+                  console.error('[Engine] Failed to persist auto-reply for retry:', dbErr);
+                }
+                setTimeout(() => this.sentMessageIds.delete(sentMsg.key.id!), 15000);
+              }
+              if (saveConvos) await this.logChat(remoteJid, 'assistant', responseText || `[${matchedRule.replyType || 'text'}]`, undefined, 'keyword', fromNumber, sentMsg?.key?.id, matchedRule.replyType || 'text');
+              const rType = matchedRule.replyType || 'text';
+              this.emitOut({
+                messageId: sentMsg?.key?.id, jid: remoteJid, to: fromNumber, type: rType, text: responseText, source: 'autoreply',
+                media: rType !== 'text' && matchedRule.mediaUrl ? { mediaId: null, mimeType: rType === 'document' ? 'application/pdf' : `${rType}/*`, fileName: matchedRule.fileName || null, size: 0, url: matchedRule.mediaUrl } : null
+              });
+              aiHandled = true;
+              console.log(`[AutoReply] Sent ${matchedRule.replyType || 'text'} response.`);
+            } catch (sendErr) {
+              console.error('[AutoReply] Failed to send response:', sendErr);
+              await this.sock.sendMessage(remoteJid, { text: `[Error sending media] ${responseText}` }, { quoted: msg });
+            }
+          } else {
+            console.log(`[Reply] NO REPLY ${remoteJid}: no active AI agent for this session and no keyword rule matched.`);
+          }
+        }
+      }
+    } catch (err) {
+      console.error('[AutoReply] Error processing message:', err);
+    }
+
+    // --- Integration API event (after the reply, so aiHandled / handedOff are known) ---
+    if (type === 'notify' && (inType !== 'unknown' || textContent)) {
+      try {
+        this.events.emit('message.in', {
+          messageId: msg.key.id,
+          from: fromNumber,
+          jid: remoteJid,
+          pushName: pushName || null,
+          type: inType,
+          text: textContent || '',
+          ...(media ? { media } : {}),
+          ...(transcript ? { transcript } : {}),
+          ...(sentiment ? { sentiment } : {}),
+          aiHandled,
+          ...(handedOff ? { handedOff: true } : {}),
+          timestamp: new Date((Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000)) * 1000)
+        });
+      } catch (e) { console.error('[Engine] message.in listener error:', e); }
+    }
+
+    return {
+      sessionId: this.sessionId,
+      id: remoteJid,
+      notify: pushName,
+      name: undefined, // Never overwrite name from a message upsert
+      hasMessaged: true
+    };
+  }
+
+  /** The bot was resumed for these chats: a new hand-off may fire again (new takeover window). */
+  public resetHandoff(jids: string[]) {
+    for (const j of jids) { this.lastHandoffAt.delete(j); this.negativeStreak.delete(j); }
+  }
+
+  /** Send the short "transferring you to support" reply (integration hand-off). */
+  private async sendHoldingReply(remoteJid: string, quoted: any, agent: any, saveConvos: boolean, to: string) {
+    const text = holdingText(agent);
+    try {
+      await humanDelay(600);
+      const sent = await this.sock.sendMessage(remoteJid, { text }, { quoted });
+      this.trackSent(sent);
+      if (saveConvos) await this.logChat(remoteJid, 'assistant', text, undefined, 'ai', to, sent?.key?.id, 'text');
+      this.emitOut({ messageId: sent?.key?.id, jid: remoteJid, to, type: 'text', text, source: 'ai' });
+    } catch (e) {
+      console.error('[Handoff] holding reply failed:', e);
+    }
+  }
+
+  /**
+   * Hand the chat off to the customer system: pause the bot for this chat UNTIL RESUMED (muted_chats),
+   * summarise the issue with the AI and emit `conversation.handoff` — at most once per takeover window.
+   */
+  private async handoff(p: { remoteJid: string; number: string; pushName?: string; agent: any; history: { role: 'user' | 'assistant'; text: string }[]; lastMessage: string; sentiment: Sentiment | null; category: string; reason: string }): Promise<boolean> {
+    const last = this.lastHandoffAt.get(p.remoteJid) || 0;
+    if (Date.now() - last < 10 * 60 * 1000) return false; // same window (e.g. pause write failed)
+    this.lastHandoffAt.set(p.remoteJid, Date.now());
+    this.negativeStreak.delete(p.remoteJid);
+    try {
+      await storage.saveItem('muted_chats', { sessionId: this.sessionId, chatId: p.remoteJid, mutedUntil: UNTIL_RESUMED });
+    } catch (e) { console.error('[Handoff] pause failed:', e); }
+    let summary: string | null = null;
+    try { summary = await summarizeHandoff(p.agent, p.history, p.lastMessage); } catch { summary = null; }
+    console.log(`[Handoff] ${p.remoteJid} → ${p.category} (${p.reason})`);
+    try {
+      this.events.emit('conversation.handoff', {
+        number: p.number,
+        jid: p.remoteJid,
+        pushName: p.pushName || null,
+        reason: p.reason,
+        category: p.category,
+        summary: summary || p.lastMessage.slice(0, 300),
+        lastMessage: p.lastMessage,
+        sentiment: p.sentiment || null,
+        timestamp: new Date()
+      });
+    } catch (e) { console.error('[Engine] handoff listener error:', e); }
+    return true;
+  }
+
+  private async shouldSaveConversations(): Promise<boolean> {
+    const s = await storage.getItem('sessions', { id: this.sessionId });
+    return !(s && s.saveConversations === false);
+  }
+
   // Notify the configured supervisor on WhatsApp that a chat needs human intervention.
   private async notifySupervisor(supervisorPhone: string, sessionRec: any, customerJid: string, pushName: string | undefined, lastMessage: string) {
     try {
@@ -947,7 +1129,8 @@ export class WhatsAppEngine {
    * Without `opts` the message content is exactly what it always was (legacy callers);
    * `opts` (mimeType / fileName) is used by the integration API.
    */
-  async send(to: string, type: OutType, content: string, caption?: string, opts?: SendOptions): Promise<{ success: true; timestamp: number; messageId: string | null; jid: string }> {
+  async send(to: string, type: OutType, content: string, caption?: string, opts?: SendOptions,
+    meta?: { source?: 'integration' | 'campaign' | 'dashboard' | 'system' }): Promise<{ success: true; timestamp: number; messageId: string | null; jid: string }> {
     if (this.status !== 'CONNECTED' || !this.sock) throw new Error("Device is not connected!");
 
     const jid = toUserJid(to);
@@ -980,11 +1163,37 @@ export class WhatsAppEngine {
       }
       this.touch();
 
+      // Integration: everything the device sends outside POST /devices/:id/messages → message.out
+      const source = meta?.source || 'dashboard';
+      if (source !== 'integration' && source !== 'system' && sentMsg?.key?.id && this.integrationWants()) {
+        this.describeOutgoing(type, content, caption, opts, sentMsg.key.id).then(async (media) => {
+          const text = type === 'text' ? content : (caption || '');
+          const number = jid.split('@')[0];
+          if (source === 'campaign' && await this.shouldSaveConversations()) {
+            await this.logChat(jid, 'assistant', text || `[${type}]`, undefined, 'campaign', number, sentMsg.key.id, type, { media });
+          }
+          this.emitOut({ messageId: sentMsg.key.id, jid, to: number, type, text, media, source });
+        }).catch(e => console.error('[Engine] message.out failed:', e?.message || e));
+      }
+
       return { success: true, timestamp: Date.now(), messageId: sentMsg?.key?.id || null, jid };
     } catch (error) {
       console.error(`[API] Send failed:`, error);
       throw error;
     }
+  }
+
+  /** Media descriptor for an outgoing message: bytes stored (de-duplicated) for base64 content, URL only otherwise. */
+  private async describeOutgoing(type: string, content: string, caption?: string, opts?: SendOptions, messageId?: string): Promise<MediaDescriptor | null> {
+    if (type === 'text' || !content) return null;
+    const isUrl = content.startsWith('http://') || content.startsWith('https://');
+    const dataMime = content.startsWith('data:') && content.includes(';') ? content.slice(5, content.indexOf(';')) : '';
+    const mimeType = opts?.mimeType || dataMime || (type === 'document' ? 'application/pdf' : `${type}/*`);
+    const fileName = opts?.fileName || (type === 'document' ? (caption || (isUrl ? content.split('?')[0].split('/').pop() : null) || 'file.pdf') : null);
+    if (isUrl) return { mediaId: null, mimeType, fileName, size: 0, url: content, ...(caption ? { caption } : {}) };
+    const buf = Buffer.from(content.includes(',') ? content.split(',')[1] : content, 'base64');
+    const stored = await saveMedia(this.sessionId, buf, { mimeType, fileName, ptt: type === 'audio' ? opts?.ptt !== false : undefined, direction: 'out', messageId });
+    return { ...stored, ...(caption ? { caption } : {}) };
   }
 
   async logout() {
@@ -1093,14 +1302,15 @@ export class WhatsAppEngine {
         .sort({ timestamp: -1 })
         .limit(limit)
         .lean();
-      return rows.reverse().map(r => ({ role: (r.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant', text: r.text }));
+      return rows.reverse().filter(r => r.text).map(r => ({ role: (r.role === 'assistant' ? 'assistant' : 'user') as 'user' | 'assistant', text: r.text }));
     } catch (e) {
       console.error('[Engine] buildHistory failed:', e);
       return [];
     }
   }
 
-  private async logChat(remoteJid: string, role: 'user' | 'assistant', text: string, pushName?: string, source: 'ai' | 'keyword' | 'manual' = 'manual', senderNumber?: string, messageId?: string, msgType?: string) {
+  private async logChat(remoteJid: string, role: 'user' | 'assistant', text: string, pushName?: string, source: 'ai' | 'keyword' | 'manual' | 'phone' | 'campaign' = 'manual', senderNumber?: string, messageId?: string, msgType?: string,
+    extra?: { media?: MediaDescriptor | null; transcript?: string; sentiment?: Sentiment | null }) {
     try {
       await ChatLog.create({
         sessionId: this.sessionId,
@@ -1109,6 +1319,9 @@ export class WhatsAppEngine {
         senderNumber: senderNumber || '',
         ...(messageId ? { messageId } : {}),
         ...(msgType && msgType !== 'unknown' ? { type: msgType } : {}),
+        ...(extra?.media ? { media: extra.media } : {}),
+        ...(extra?.transcript ? { transcript: extra.transcript } : {}),
+        ...(extra?.sentiment ? { sentiment: extra.sentiment } : {}),
         role,
         text: (text || '').slice(0, 4000),
         pushName,
@@ -1128,10 +1341,7 @@ export class WhatsAppEngine {
       if (process.env.GROQ_API_KEY) keys.push(process.env.GROQ_API_KEY);
       if (keys.length === 0) { console.warn('[STT] No Groq key available for transcription.'); return null; }
 
-      let audio = await downloadMediaMessage(
-        msg, 'buffer', {},
-        { logger: P({ level: 'silent' }) as any, reuploadRequest: this.sock.updateMediaMessage }
-      ) as Buffer;
+      let audio = await this.downloadMedia(msg);
       if (!audio || !audio.length) return null;
 
       try { audio = await transcodeToWav(audio); } catch (e) { console.warn('[STT] WAV transcode failed, using raw:', (e as any).message); }
@@ -1201,9 +1411,9 @@ export class WhatsAppEngine {
         }
       }
 
-      await new Promise(r => setTimeout(r, 800 + Math.random() * 1200));
+      await humanDelay(800 + Math.random() * 1200);
       await this.sock.sendPresenceUpdate('recording', remoteJid);
-      await new Promise(r => setTimeout(r, 1500));
+      await humanDelay(1500);
       await this.sock.sendPresenceUpdate('paused', remoteJid);
 
       const sent = await this.sock.sendMessage(
@@ -1226,7 +1436,13 @@ export class WhatsAppEngine {
         }
       }
 
-      if (saveConvos) await this.logChat(remoteJid, 'assistant', '🎤 [رسالة صوتية]' + (entry.answer ? ` ${entry.answer}` : ''), undefined, 'ai');
+      const to = this.numberFor(remoteJid, quotedMsg?.key);
+      let voiceMedia: MediaDescriptor | null = null;
+      if (this.integrationWants()) {
+        try { voiceMedia = await saveMedia(this.sessionId, audioBuffer, { mimeType: mime, fileName: null, ptt: true, direction: 'out', messageId: sent?.key?.id }); } catch { voiceMedia = null; }
+      }
+      if (saveConvos) await this.logChat(remoteJid, 'assistant', '🎤 [رسالة صوتية]' + (entry.answer ? ` ${entry.answer}` : ''), undefined, 'ai', to, sent?.key?.id, 'audio', { media: voiceMedia });
+      this.emitOut({ messageId: sent?.key?.id, jid: remoteJid, to, type: 'audio', text: entry.answer ? String(entry.answer) : '', media: voiceMedia, source: 'ai' });
       console.log(`[AI] Sent VOICE answer to ${remoteJid}`);
     } catch (e) {
       console.error('[AI] Failed to send voice answer:', e);
@@ -1243,9 +1459,9 @@ export class WhatsAppEngine {
       const dataMime = media.startsWith('data:') ? media.slice(5, media.indexOf(';')) : '';
 
       const presence = entry.mediaType === 'video' ? 'recording' : 'composing';
-      await new Promise(r => setTimeout(r, 800 + Math.random() * 1200));
+      await humanDelay(800 + Math.random() * 1200);
       await this.sock.sendPresenceUpdate(presence, remoteJid);
-      await new Promise(r => setTimeout(r, 1200));
+      await humanDelay(1200);
       await this.sock.sendPresenceUpdate('paused', remoteJid);
 
       let payload: any;
@@ -1263,7 +1479,18 @@ export class WhatsAppEngine {
         sentMessagesCache.set(sent.key.id, sent);
         setTimeout(() => this.sentMessageIds.delete(sent.key.id!), 15000);
       }
-      if (saveConvos) await this.logChat(remoteJid, 'assistant', `📎 [${entry.mediaType}]` + (entry.answer ? ` ${entry.answer}` : ''), undefined, 'ai');
+      const to = this.numberFor(remoteJid, quotedMsg?.key);
+      let outMedia: MediaDescriptor | null = null;
+      if (this.integrationWants()) {
+        const mt = dataMime || (entry.mediaType === 'image' ? 'image/jpeg' : entry.mediaType === 'video' ? 'video/mp4' : 'application/octet-stream');
+        try {
+          outMedia = isUrl
+            ? { mediaId: null, mimeType: mt, fileName: entry.fileName || null, size: 0, url: media }
+            : await saveMedia(this.sessionId, buf(), { mimeType: mt, fileName: entry.fileName || null, direction: 'out', messageId: sent?.key?.id });
+        } catch { outMedia = null; }
+      }
+      if (saveConvos) await this.logChat(remoteJid, 'assistant', `📎 [${entry.mediaType}]` + (entry.answer ? ` ${entry.answer}` : ''), undefined, 'ai', to, sent?.key?.id, entry.mediaType, { media: outMedia });
+      this.emitOut({ messageId: sent?.key?.id, jid: remoteJid, to, type: entry.mediaType || 'document', text: caption || '', media: outMedia, source: 'ai' });
       console.log(`[AI] Sent ${entry.mediaType} answer to ${remoteJid}`);
     } catch (e) {
       console.error('[AI] Failed to send media answer:', e);

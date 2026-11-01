@@ -42,6 +42,9 @@ export interface IAIAgent extends Document {
   aiModel: string;
   isActive: boolean;
   fallbackToAI: boolean;
+  handoffEnabled?: boolean;       // integration: hand chats off to the customer system (conversation.handoff)
+  handoffMessage?: string;        // short holding reply sent on hand-off ('' = default text)
+  negativeHandoffAfter?: number;  // auto hand-off after N negative messages in a row (0 = off)
   knowledgeBase: IKnowledgeEntry[];
   documents: IKnowledgeDocument[];
   groqKeys: IGroqKey[];
@@ -91,6 +94,9 @@ const AIAgentSchema = new Schema<IAIAgent>({
   aiModel: { type: String, default: 'llama-3.1-8b-instant' },
   isActive: { type: Boolean, default: false },
   fallbackToAI: { type: Boolean, default: false },
+  handoffEnabled: { type: Boolean, default: true },
+  handoffMessage: { type: String, default: '' },
+  negativeHandoffAfter: { type: Number, default: 0 },
   knowledgeBase: { type: [KnowledgeEntrySchema], default: [] },
   documents: { type: [KnowledgeDocumentSchema], default: [] },
   groqKeys: { type: [GroqKeySchema], default: [] },
