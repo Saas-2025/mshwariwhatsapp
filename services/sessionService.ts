@@ -1,6 +1,8 @@
-import { WhatsAppEngine } from './whatsappEngine.js';
+import { WhatsAppEngine, LiveStatus } from './whatsappEngine.js';
 import { storage } from './storage.js';
-import { ISession } from '../models/Session.js';
+import { ISession, Session } from '../models/Session.js';
+import { wireIntegrationEvents, forgetIntegrationState } from './integrationEvents.js';
+import { IntegrationWebhookConfig } from './integrationWebhooks.js';
 
 export interface ActiveSession {
     id: string;
@@ -10,10 +12,38 @@ export interface ActiveSession {
     webhookUrl?: string; // Legacy
     webhookUrls?: string[]; // Legacy
     webhooks?: { name: string; url: string }[]; // New
+    integrationWebhook?: IntegrationWebhookConfig | null; // Signed integration-API webhook (secret never returned)
+    createdAt?: string;
 }
+
+/** Initial integration status for a session loaded from the DB (before any live event). */
+const seedStatus = (dbStatus?: string): LiveStatus =>
+    (dbStatus === 'DISCONNECTED' || dbStatus === 'TERMINATED') ? 'DISCONNECTED' : 'IDLE';
 
 export class SessionService {
     private static sessions = new Map<string, ActiveSession>();
+    // socket.io server, used to refresh dashboards when a session changes via the REST/integration API
+    private static io: any = null;
+    // True once every stored session is registered in memory (resumes may still be in progress)
+    private static ready = false;
+
+    static setIO(io: any) {
+        this.io = io;
+    }
+
+    static isReady(): boolean {
+        return this.ready;
+    }
+
+    /** Ask the user's open dashboards to refresh their device list. */
+    static notifyUser(userId: string) {
+        this.io?.to(`user:${userId}`).emit('sessions-updated');
+    }
+
+    private static register(active: ActiveSession) {
+        wireIntegrationEvents(active);
+        this.sessions.set(active.id, active);
+    }
 
     /**
      * Initialize and load all sessions from storage in parallel.
@@ -24,35 +54,49 @@ export class SessionService {
             const storedSessions: ISession[] = await storage.getItems('sessions');
             console.log(`Found ${storedSessions.length} total sessions in storage.`);
 
+            // Pass 1: register every session (so lists/lookups are complete immediately)
+            const toResume: { s: ISession; engine: WhatsAppEngine }[] = [];
             for (const s of storedSessions) {
                 if (!s.userId) continue;
 
                 const engine = new WhatsAppEngine(s.userId, s.id);
-                this.sessions.set(s.id, {
+                engine.seedLiveState({
+                    status: seedStatus(s.status),
+                    phone: s.phone || null,
+                    pushName: s.pushName || null,
+                    lastSeenAt: s.lastSeenAt ? new Date(s.lastSeenAt) : null
+                });
+                this.register({
                     id: s.id,
                     name: s.name,
                     userId: s.userId,
                     webhookUrl: s.webhookUrl,
                     webhookUrls: s.webhookUrls || [],
                     webhooks: s.webhooks || [],
+                    integrationWebhook: s.integrationWebhook || null,
+                    createdAt: s.createdAt,
                     engine
                 });
 
-                if (s.status === 'CONNECTED') {
-                    console.log(`[Startup] Attempting to resume session ${s.id} for user ${s.userId}...`);
-                    try {
-                        await engine.startSession(
-                            (qr) => console.log(`[Startup] QR generated for ${s.id}`),
-                            () => console.log(`[Startup] Session ${s.id} resumed!`)
-                        );
-                        // Add a delay to prevent CPU/RAM spikes during simultaneous startups
-                        await new Promise(resolve => setTimeout(resolve, 2000));
-                    } catch (err: any) {
-                        console.error(`[Startup] Failed to resume ${s.id}`, err.message);
-                    }
+                if (s.status === 'CONNECTED') toResume.push({ s, engine });
+            }
+            this.ready = true;
+
+            // Pass 2: resume previously connected sessions one by one
+            console.log(`Loaded ${this.sessions.size} active sessions in memory.`);
+            for (const { s, engine } of toResume) {
+                console.log(`[Startup] Attempting to resume session ${s.id} for user ${s.userId}...`);
+                try {
+                    await engine.startSession(
+                        (qr) => console.log(`[Startup] QR generated for ${s.id}`),
+                        () => console.log(`[Startup] Session ${s.id} resumed!`)
+                    );
+                    // Add a delay to prevent CPU/RAM spikes during simultaneous startups
+                    await new Promise(resolve => setTimeout(resolve, 2000));
+                } catch (err: any) {
+                    console.error(`[Startup] Failed to resume ${s.id}`, err.message);
                 }
             }
-            console.log(`Loaded ${this.sessions.size} active sessions in memory.`);
             return true;
         } catch (error) {
             console.error('Failed to load sessions:', error);
@@ -80,6 +124,24 @@ export class SessionService {
         return Array.from(this.sessions.values()).filter(s => s.userId === userId);
     }
 
+    /**
+     * Device limit for a user: the plan's maxSessions when subscribed, else the per-user maxSessions.
+     * 0 = unlimited. Admins are always unlimited. Shared by the socket UI and the integration API.
+     */
+    static async checkSessionLimit(userId: string, isAdmin: boolean): Promise<{ allowed: boolean; limit: number; used: number }> {
+        const used = this.getUserSessions(userId).length;
+        if (isAdmin) return { allowed: true, limit: 0, used };
+        const me = await storage.getItem('users', { _id: userId });
+        let limit = Number(me?.maxSessions) || 0;
+        if (me?.planId) {
+            try {
+                const plan = await storage.getItem('plans', { _id: me.planId });
+                if (plan) limit = Number(plan.maxSessions) || 0;
+            } catch { /* invalid planId → fall back to maxSessions */ }
+        }
+        return { allowed: !(limit > 0 && used >= limit), limit, used };
+    }
+
     static async createSession(userId: string, name: string): Promise<string> {
         const sessionId = 'sess_' + Date.now();
         const engine = new WhatsAppEngine(userId, sessionId);
@@ -87,12 +149,13 @@ export class SessionService {
         const webhookUrls: string[] = []; // Default empty
         const webhooks: { name: string; url: string }[] = []; // Default empty
 
-        this.sessions.set(sessionId, { id: sessionId, name, userId, engine, webhookUrl, webhookUrls, webhooks });
+        this.register({ id: sessionId, name, userId, engine, webhookUrl, webhookUrls, webhooks, integrationWebhook: null, createdAt: new Date().toISOString() });
 
         try {
             await storage.saveItem('sessions', { id: sessionId, name, userId, status: 'IDLE', webhookUrl });
         } catch (saveError) {
             console.error('Failed to save session to storage:', saveError);
+            this.sessions.delete(sessionId);
             // We might want to throw here to prevent in-memory only sessions
             throw saveError;
         }
@@ -104,70 +167,87 @@ export class SessionService {
         const session = this.sessions.get(sessionId);
         if (!session || (session.userId !== userId && !isAdmin)) return false;
 
+        session.integrationWebhook = null; // no device.status webhook for a deleted device
         await session.engine.logout();
+        session.engine.events.removeAllListeners();
         this.sessions.delete(sessionId);
+        forgetIntegrationState(sessionId);
 
         try {
-            await storage.deleteItem('sessions', { id: sessionId, userId });
+            await storage.deleteItem('sessions', { id: sessionId, userId: session.userId });
         } catch (e) {
             console.error('Failed to delete session from storage:', e);
         }
         return true;
     }
 
-    static async startSessionConnection(sessionId: string, userId: string, socket: any, io: any, isAdmin = false) {
+    /**
+     * Start (or resume) the WhatsApp connection of a session.
+     * `socket` is optional: the dashboard passes its socket.io client to receive QR/status events;
+     * the integration API passes null and reads the engine's live state instead.
+     * `options.pairingPhone` switches linking from QR to an 8-char pairing code.
+     */
+    static async startSessionConnection(sessionId: string, userId: string, socket: any | null, io: any | null, isAdmin = false, options?: { pairingPhone?: string | null }): Promise<{ ok: boolean; error?: string }> {
         const session = this.sessions.get(sessionId);
         if (!session || (session.userId !== userId && !isAdmin)) {
-            socket.emit('error', 'Session not found');
-            return;
+            socket?.emit('error', 'Session not found');
+            return { ok: false, error: 'Session not found' };
         }
+        const ioRef = io || this.io;
+        const notifyRoom = () => ioRef?.to(`user:${userId}`).emit('sessions-updated');
 
         try {
-            socket.emit('session-status', { sessionId, status: 'connecting' });
+            socket?.emit('session-status', { sessionId, status: 'connecting' });
 
             await session.engine.startSession(
                 (qrCodeDataUrl) => {
-                    socket.emit('session-qr', { sessionId, qr: qrCodeDataUrl });
-                    socket.emit('session-status', { sessionId, status: 'qr' });
+                    socket?.emit('session-qr', { sessionId, qr: qrCodeDataUrl });
+                    socket?.emit('session-status', { sessionId, status: 'qr' });
 
                     this.updateSessionStatusInStorage(sessionId, 'QR');
-                    io.to(`user:${userId}`).emit('sessions-updated');
+                    notifyRoom();
                 },
                 () => {
                     console.log(`Session ${sessionId} connected!`);
-                    socket.emit('session-status', { sessionId, status: 'connected' });
+                    socket?.emit('session-status', { sessionId, status: 'connected' });
 
                     this.updateSessionStatusInStorage(sessionId, 'CONNECTED');
-                    io.to(`user:${userId}`).emit('sessions-updated');
+                    notifyRoom();
                 },
                 (reason) => {
                     console.error(`Session ${sessionId} connection error:`, reason);
-                    socket.emit('session-status', { sessionId, status: 'ERROR' });
+                    socket?.emit('session-status', { sessionId, status: 'ERROR' });
                     this.updateSessionStatusInStorage(sessionId, 'DISCONNECTED');
-                    io.to(`user:${userId}`).emit('sessions-updated');
-                }
+                    notifyRoom();
+                },
+                options
             );
-        } catch (error) {
+            return { ok: true };
+        } catch (error: any) {
             console.error('Session start error:', error);
-            socket.emit('session-status', { sessionId, status: 'error' });
+            socket?.emit('session-status', { sessionId, status: 'error' });
+            return { ok: false, error: error?.message || 'start failed' };
         }
     }
 
-    static async logoutSession(sessionId: string, userId: string, socket: any, io: any, isAdmin = false) {
+    static async logoutSession(sessionId: string, userId: string, socket: any | null, io: any | null, isAdmin = false): Promise<boolean> {
         const session = this.sessions.get(sessionId);
         if (session && (session.userId === userId || isAdmin)) {
             await session.engine.logout();
-            socket.emit('session-status', { sessionId, status: 'disconnected' });
+            socket?.emit('session-status', { sessionId, status: 'disconnected' });
 
             this.updateSessionStatusInStorage(sessionId, 'DISCONNECTED');
-            io.to(`user:${userId}`).emit('sessions-updated');
+            (io || this.io)?.to(`user:${userId}`).emit('sessions-updated');
+            return true;
         }
+        return false;
     }
 
     private static updateSessionStatusInStorage(sessionId: string, status: string) {
-        storage.getItem('sessions', { id: sessionId }).then(s => {
-            if (s) { s.status = status; storage.saveItem('sessions', s); }
-        });
+        // Targeted $set (no read-modify-write of the whole document), so a concurrent webhook /
+        // settings update made between the read and the write can't be overwritten.
+        Session.updateOne({ id: sessionId }, { $set: { status } })
+            .catch(e => console.error('Failed to update session status:', e?.message || e));
     }
 
     static updateSessionWebhooks(sessionId: string, webhooks: { name: string, url: string }[]) {
@@ -179,5 +259,11 @@ export class SessionService {
             session.webhookUrls = [];
             this.sessions.set(sessionId, session);
         }
+    }
+
+    /** Update the in-memory copy of the signed integration webhook (mutated in place: event wiring holds the object). */
+    static updateIntegrationWebhook(sessionId: string, cfg: IntegrationWebhookConfig | null) {
+        const session = this.sessions.get(sessionId);
+        if (session) session.integrationWebhook = cfg;
     }
 }
