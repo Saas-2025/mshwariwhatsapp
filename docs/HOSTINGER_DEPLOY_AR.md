@@ -8,6 +8,16 @@
 3. استخدم **نفس `MONGO_URI`**. الأجهزة المربوطة ومفاتيح API والحسابات كلها محفوظة فيها، فلا تحتاج لإعادة مسح الـ QR في الغالب.
 4. استخدم **نفس `JWT_SECRET`** الحالي إن أردت ألا يُطلب من المستخدمين تسجيل الدخول من جديد. مفاتيح API (`ak_…`) لا تتأثر في الحالتين.
 
+## الطريقة 0: الربط مع GitHub (فرع `deploy/hostinger`)
+عند النشر من GitHub، الملفات المبنية `dist/` و `dist-server/` غير موجودة في المستودع، لذلك يجب أن يبنيها Hostinger:
+- **Framework / Application type:** Express (أو Other).
+- **Node version:** 22.
+- **Branch:** `deploy/hostinger`.
+- **Build command:** `npm run build:hostinger`
+- **Entry file:** `dist-server/server.js` — وليس `src/server.js`.
+- **Output directory:** اتركه فارغاً.
+- متغيرات البيئة كما في الطريقة 1 أدناه.
+
 ## الطريقة 1: Hostinger Node.js Web App (لوحة hPanel)
 1. من hPanel اختر: **Websites ← Add Website ← Node.js Apps**، واختر **Upload files** وارفع الملف `mshwari-whatsapp-hostinger.zip`.
 2. الإعدادات:
