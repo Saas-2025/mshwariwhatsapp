@@ -12,7 +12,8 @@
     "build:server": "tsc -p tsconfig.server.json",
     "start:prod": "node dist-server/server.js",
     "test": "npm run build:server && node --test tests/unit.test.mjs tests/unit-v11.test.mjs tests/integration-api.test.mjs tests/integration-v11.test.mjs",
-    "start:hostinger": "node dist-server/server.js"
+    "start:hostinger": "node dist-server/server.js",
+    "build:hostinger": "vite build && tsc -p tsconfig.server.json"
   },
   "dependencies": {
     "@types/cors": "^2.8.19",
