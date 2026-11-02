@@ -2,9 +2,9 @@
 node_modules
 
 # Build output
-dist
+# dist  (committed on deploy/hostinger — Hostinger Git deploy runs no build)
 dist-ssr
-dist-server
+# dist-server  (committed on deploy/hostinger)
 
 # Logs
 logs
