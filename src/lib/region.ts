@@ -1,7 +1,7 @@
 // Shared pricing-region helpers: detect the visitor's region (EG vs SA/international)
 // and pick the right price/currency from a plan.
 
-const baseUrl = () => (import.meta.env.VITE_API_URL || 'http://localhost:3050').replace(/\/$/, '');
+const baseUrl = () => (import.meta.env.VITE_API_URL || window.location.origin).replace(/\/$/, '');
 
 export type Region = 'EG' | 'SA';
 

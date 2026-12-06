@@ -9,7 +9,7 @@ interface Convo { remoteJid: string; number: string; pushName?: string; lastText
 interface ChatMsg { role: 'user' | 'assistant'; text: string; source?: string; pushName?: string; timestamp: number; }
 interface ChatCfg { aiDisabled: boolean; customPrompt: string; categoryId?: string; }
 
-const baseUrl = () => (import.meta.env.VITE_API_URL || 'http://localhost:3050').replace(/\/$/, '');
+const baseUrl = () => (import.meta.env.VITE_API_URL || window.location.origin).replace(/\/$/, '');
 const authH = () => ({ Authorization: `Bearer ${localStorage.getItem('token')}` });
 const jsonH = () => ({ 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token')}` });
 

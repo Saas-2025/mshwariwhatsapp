@@ -6,8 +6,8 @@ import { QRCodeSVG } from 'qrcode.react';
 interface Session {
     id: string;
     name: string;
-    status: 'IDLE' | 'QR' | 'CONNECTED' | 'ERROR' | 'connecting' | 'disconnected';
-    qr?: string;
+    status: 'IDLE' | 'CONNECTING' | 'QR' | 'CONNECTED' | 'ERROR' | 'connecting' | 'disconnected';
+    qr?: string | null;
     phoneNumber?: string;
     ownerName?: string;
     autoReplyEnabled?: boolean;
@@ -31,7 +31,8 @@ const Devices: React.FC<DevicesProps> = ({ socket }) => {
         socket.emit('list-sessions');
 
         const handleList = (list: any[]) => {
-            setSessions(prev => list.map(s => ({ ...s, qr: prev.find(p => p.id === s.id)?.qr })));
+            // The server sends the current QR with the list; keep the last one only if it sent none
+            setSessions(prev => list.map(s => ({ ...s, qr: s.qr !== undefined ? s.qr : prev.find(p => p.id === s.id)?.qr })));
         };
         const handleUpdate = () => socket.emit('list-sessions');
         const handleStatus = ({ sessionId, status }: any) => setSessions(prev => prev.map(s => s.id === sessionId ? { ...s, status } : s));
@@ -73,6 +74,7 @@ const Devices: React.FC<DevicesProps> = ({ socket }) => {
         switch (status) {
             case 'CONNECTED': return { label: 'متصل', dot: 'bg-emerald-500', chip: 'bg-emerald-50 text-emerald-600', ring: 'bg-emerald-100 text-emerald-600' };
             case 'QR': return { label: 'بانتظار المسح', dot: 'bg-blue-500', chip: 'bg-blue-50 text-blue-600', ring: 'bg-blue-100 text-blue-600' };
+            case 'CONNECTING': // reconnecting on its own (device still linked)
             case 'connecting': return { label: 'جاري الاتصال', dot: 'bg-amber-500', chip: 'bg-amber-50 text-amber-600', ring: 'bg-amber-100 text-amber-600' };
             case 'ERROR': return { label: 'خطأ', dot: 'bg-red-500', chip: 'bg-red-50 text-red-600', ring: 'bg-red-100 text-red-600' };
             default: return { label: 'غير متصل', dot: 'bg-slate-400', chip: 'bg-slate-100 text-slate-500', ring: 'bg-slate-100 text-slate-400' };
@@ -162,7 +164,7 @@ const Devices: React.FC<DevicesProps> = ({ socket }) => {
                                         <div className="mb-4 bg-white p-2 rounded-xl border border-slate-100 shadow-sm"><QRCodeSVG value={session.qr} size={128} /></div>
                                     ) : (
                                         <div className={`px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1.5 mb-4 ${meta.chip}`}>
-                                            <div className={`w-2 h-2 rounded-full ${meta.dot} ${session.status === 'CONNECTED' || session.status === 'connecting' ? 'animate-pulse' : ''}`} />{meta.label}
+                                            <div className={`w-2 h-2 rounded-full ${meta.dot} ${session.status === 'CONNECTED' || session.status === 'connecting' || session.status === 'CONNECTING' ? 'animate-pulse' : ''}`} />{meta.label}
                                         </div>
                                     )}
 

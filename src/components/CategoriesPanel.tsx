@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Tags, Plus, Trash2, Save, X } from 'lucide-react';
 import { CATEGORY_COLORS, CATEGORY_COLOR_KEYS, catColor, Category } from '../lib/categories';
 
-const baseUrl = () => (import.meta.env.VITE_API_URL || 'http://localhost:3050').replace(/\/$/, '');
+const baseUrl = () => (import.meta.env.VITE_API_URL || window.location.origin).replace(/\/$/, '');
 const jsonH = () => ({ 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token')}` });
 const authH = () => ({ Authorization: `Bearer ${localStorage.getItem('token')}` });
 

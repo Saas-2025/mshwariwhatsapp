@@ -14,8 +14,9 @@ import CategoriesPanel from '../components/CategoriesPanel';
 interface Session {
   id: string;
   name: string;
-  status: 'IDLE' | 'QR' | 'CONNECTED' | 'ERROR' | 'connecting' | 'disconnected';
-  qr?: string;
+  status: 'IDLE' | 'CONNECTING' | 'QR' | 'CONNECTED' | 'ERROR' | 'connecting' | 'disconnected';
+  qr?: string | null;
+  lastError?: string | null;
   phoneNumber?: string;
   webhookUrl?: string;
   webhookUrls?: string[];
@@ -25,16 +26,28 @@ interface Session {
 
 type Tab = 'overview' | 'ai' | 'facebook' | 'conversations' | 'categories' | 'analytics' | 'api' | 'webhook';
 
-const apiBase = () => (import.meta.env.VITE_API_URL?.replace(/\/$/, '') || `${window.location.protocol}//${window.location.hostname}:3050`);
+const apiBase = () => (import.meta.env.VITE_API_URL || window.location.origin).replace(/\/$/, '');
 const authHeaders = () => ({ 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token')}` });
 
 const statusMeta = (status: Session['status']) => {
   switch (status) {
     case 'CONNECTED': return { label: 'متصل', dot: 'bg-emerald-500', chip: 'bg-emerald-50 text-emerald-600', ring: 'bg-emerald-100 text-emerald-600' };
     case 'QR': return { label: 'بانتظار المسح', dot: 'bg-blue-500', chip: 'bg-blue-50 text-blue-600', ring: 'bg-blue-100 text-blue-600' };
+    case 'CONNECTING': // reconnecting on its own (device still linked)
     case 'connecting': return { label: 'جاري الاتصال', dot: 'bg-amber-500', chip: 'bg-amber-50 text-amber-600', ring: 'bg-amber-100 text-amber-600' };
     case 'ERROR': return { label: 'خطأ في الاتصال', dot: 'bg-red-500', chip: 'bg-red-50 text-red-600', ring: 'bg-red-100 text-red-600' };
     default: return { label: 'غير متصل', dot: 'bg-slate-400', chip: 'bg-slate-100 text-slate-500', ring: 'bg-slate-100 text-slate-400' };
+  }
+};
+
+/** Why the device is offline, from the engine's lastError (null = nothing to explain). */
+const linkHint = (lastError?: string | null): string | null => {
+  switch (lastError) {
+    case 'QR_EXPIRED': return 'انتهت صلاحية كود الربط قبل المسح. اضغط "ربط الجهاز" لعرض كود جديد.';
+    case '405': return 'واتساب رفض الاتصال مؤقتاً. اضغط "ربط الجهاز" للمحاولة مرة أخرى بعد دقيقة.';
+    case '403': return 'واتساب منع هذا الرقم من الربط (الحساب محظور أو مقيّد).';
+    case '401': return 'تم فك ربط الجهاز من الموبايل. اضغط "ربط الجهاز" وامسح الكود من جديد.';
+    default: return null;
   }
 };
 
@@ -66,7 +79,8 @@ const SessionDetail: React.FC<{ socket: any }> = ({ socket }) => {
     const handleList = (list: Session[]) => {
       const found = list.find(s => s.id === sessionId);
       if (found) {
-        setSession(prev => ({ ...found, qr: prev?.qr }));
+        // The server sends the current QR with the list; keep the last one only if it sent none
+        setSession(prev => ({ ...found, qr: found.qr !== undefined ? found.qr : prev?.qr }));
         setNotFound(false);
       } else {
         setNotFound(true);
@@ -253,6 +267,13 @@ const SessionDetail: React.FC<{ socket: any }> = ({ socket }) => {
                   <div className="bg-white p-3 rounded-xl border border-slate-100 shadow-sm"><QRCodeSVG value={session.qr} size={180} /></div>
                   <p className="text-sm text-slate-500 mt-3">افتح واتساب ← الأجهزة المرتبطة ← امسح الكود</p>
                 </div>
+              ) : session.status === 'QR' || session.status === 'CONNECTING' || session.status === 'connecting' ? (
+                <div className="flex flex-col items-center bg-slate-50 rounded-2xl border border-slate-200 p-6 text-slate-500">
+                  <RefreshCw size={28} className="animate-spin mb-3" />
+                  <p className="text-sm">{session.status === 'QR' ? 'جاري تجهيز كود الربط…' : 'جاري الاتصال بواتساب…'}</p>
+                </div>
+              ) : linkHint(session.lastError) ? (
+                <div className="bg-amber-50 border border-amber-200 text-amber-700 rounded-2xl p-4 text-sm">{linkHint(session.lastError)}</div>
               ) : null}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -325,6 +346,9 @@ const SessionDetail: React.FC<{ socket: any }> = ({ socket }) => {
                   <button onClick={handleStart} className="flex-1 min-w-[140px] py-3 bg-emerald-500 text-white rounded-xl font-bold hover:bg-emerald-600 shadow-lg shadow-emerald-500/20">ربط الجهاز</button>
                 ) : session.status === 'CONNECTED' ? (
                   <button onClick={handleLogout} className="flex-1 min-w-[140px] py-3 bg-amber-50 text-amber-600 rounded-xl font-bold hover:bg-amber-100">تسجيل خروج</button>
+                ) : session.status === 'CONNECTING' ? (
+                  // Reconnecting on its own: no action needed (and "إعادة تعيين" here would unlink the device)
+                  <button disabled className="flex-1 min-w-[140px] py-3 bg-amber-50 text-amber-600 rounded-xl font-bold flex items-center justify-center gap-2 cursor-default"><RefreshCw size={16} className="animate-spin" /> جاري الاتصال تلقائياً…</button>
                 ) : (
                   <button onClick={handleLogout} className="flex-1 min-w-[140px] py-3 bg-slate-100 text-slate-600 rounded-xl font-bold hover:bg-slate-200 flex items-center justify-center gap-2"><RefreshCw size={16} /> إعادة تعيين</button>
                 )}

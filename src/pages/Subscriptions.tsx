@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Check, Smartphone, MessageSquare, Megaphone, CalendarClock, Sparkles, Crown, Star, X, MessageCircle } from 'lucide-react';
 import { detectRegion, regionPrice, CONTACTS, Region } from '../lib/region';
 
-const baseUrl = () => (import.meta.env.VITE_API_URL || 'http://localhost:3050').replace(/\/$/, '');
+const baseUrl = () => (import.meta.env.VITE_API_URL || window.location.origin).replace(/\/$/, '');
 const fmt = (n: number) => (Number(n) > 0 ? Number(n).toLocaleString('en-US') : 'بلا حدود');
 
 const Subscriptions = () => {

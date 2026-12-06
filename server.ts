@@ -3,6 +3,7 @@ import express from 'express';
 import cors from 'cors';
 import { createServer } from 'http';
 import path from 'path';
+import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { Server } from 'socket.io';
 import { WhatsAppEngine } from './services/whatsappEngine.js';
@@ -17,6 +18,9 @@ import { IUser } from './models/User.js';
 import { ISession } from './models/Session.js';
 import { ISetting } from './models/Setting.js';
 import { ChatLog } from './models/index.js';
+import { normalizePhone } from './services/phone.js';
+import { maskAgent, setAgentFields, addKnowledgeEntry, updateKnowledgeEntry, removeKnowledgeEntry, addDocument, removeDocument, AgentError } from './services/agentService.js';
+import { createIntegrationRouter, integrationErrorHandler } from './services/integrationApi.js';
 import dotenv from 'dotenv';
 import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
@@ -46,7 +50,18 @@ app.use(cors({
 app.use(express.json({ limit: '50mb' })); // Combined Body Parser (JSON)
 app.use(express.urlencoded({ extended: true, limit: '50mb' })); // Body Parser (URL Encoded)
 
-app.get('/', (req, res) => res.send('WhatsApp Gateway API is Running 🚀 (V: 1.0.3)')); // Single Root Route
+// Single-app hosting (Hostinger Node.js / any VPS): when the built frontend is
+// present next to the server (`dist/`, from `npm run build`) it is served from
+// the same origin, so one app hosts both the dashboard and the API. The
+// frontend then talks to `window.location.origin` (VITE_API_URL unset).
+// Set SERVE_FRONTEND=false to keep the API-only behaviour (frontend on Vercel).
+const FRONTEND_DIR = path.resolve(process.cwd(), 'dist');
+const SERVE_FRONTEND = process.env.SERVE_FRONTEND !== 'false' && fs.existsSync(path.join(FRONTEND_DIR, 'index.html'));
+if (SERVE_FRONTEND) {
+    app.use(express.static(FRONTEND_DIR, { index: false, maxAge: '1h' }));
+} else {
+    app.get('/', (req, res) => res.send('WhatsApp Gateway API is Running 🚀 (V: 1.0.3)')); // Single Root Route
+}
 
 const httpServer = createServer(app);
 const io = new Server(httpServer, {
@@ -55,6 +70,7 @@ const io = new Server(httpServer, {
 });
 
 const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-it';
+SessionService.setIO(io);
 
 // --- Stats Endpoint ---
 
@@ -202,6 +218,10 @@ const startServer = async () => {
 };
 
 startServer();
+
+// --- Integration API v1 (server-to-server, X-API-Key: ak_...) — see docs/INTEGRATION_API_AR.md ---
+app.use('/api/integration/v1', createIntegrationRouter());
+app.use('/api/integration/v1', integrationErrorHandler);
 
 // Health/Version Check
 app.get('/api/version', (req: any, res: any) => {
@@ -508,12 +528,10 @@ app.post('/api/sessions/:sessionId/send', authenticateTokenOrApiKey, async (req:
         return res.status(400).json({ error: 'Missing required fields: number, type, content', code: 'MISSING_FIELDS' });
     }
 
-    const cleanNumber = number.replace(/\D/g, '');
-    const finalNumber = (cleanNumber.startsWith('01') && cleanNumber.length === 11)
-        ? '20' + cleanNumber.substring(1)
-        : cleanNumber;
+    // Saudi (05… / 5… → 966…) and Egypt (01… → 20…) local formats, "00" prefix stripped
+    const finalNumber = normalizePhone(number);
 
-    if (finalNumber.length < 10) {
+    if (!finalNumber) {
         return res.status(400).json({ error: 'Invalid phone number', code: 'INVALID_NUMBER' });
     }
 
@@ -532,9 +550,9 @@ app.post('/api/sessions/:sessionId/send', authenticateTokenOrApiKey, async (req:
             return res.status(400).json({ error: `Invalid type. Supported: ${validTypes.join(', ')}` });
         }
 
-        await session.engine.send(finalNumber, type as any, content, caption);
+        const sent = await session.engine.send(finalNumber, type as any, content, caption);
 
-        return res.json({ success: true, message: 'Message sent successfully', timestamp: Date.now() });
+        return res.json({ success: true, message: 'Message sent successfully', timestamp: Date.now(), messageId: sent?.messageId || null });
 
     } catch (error) {
         console.error(`API Send Error [${sessionId}]:`, error);
@@ -630,12 +648,9 @@ app.post('/api/sessions/:sessionId/messages', authenticateTokenOrApiKey, async (
     }
 
     // Normalize Number
-    const cleanNumber = to.replace(/\D/g, '');
-    const finalNumber = (cleanNumber.startsWith('01') && cleanNumber.length === 11)
-        ? '20' + cleanNumber.substring(1)
-        : cleanNumber;
+    const finalNumber = normalizePhone(to);
 
-    if (finalNumber.length < 10) {
+    if (!finalNumber) {
         return res.status(400).json({ success: false, error_code: 'INVALID_NUMBER', message: 'Invalid phone number format.' });
     }
 
@@ -676,12 +691,12 @@ app.post('/api/sessions/:sessionId/messages', authenticateTokenOrApiKey, async (
         }
 
         // 5. Send using the updated Engine logic (supports URLs)
-        await session.engine.send(finalNumber, finalType, finalContent, finalCaption);
+        const sent = await session.engine.send(finalNumber, finalType, finalContent, finalCaption);
 
         const responsePayload = {
             success: true,
-            // Generate a predictable message ID or use timestamp
-            message_id: `msg_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
+            // Real WhatsApp message id when available (fallback keeps the old synthetic format)
+            message_id: sent?.messageId || `msg_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
             status: 'queued'
         };
 
@@ -924,58 +939,8 @@ const resolveAgentOwner = (req: any, sessionId: string | null): string | null =>
     return null;
 };
 
-// Replace raw Groq keys with a masked view before sending an agent to the client.
-const maskAgent = (agent: any) => {
-    if (agent && Array.isArray(agent.groqKeys)) {
-        agent.groqKeys = agent.groqKeys.map((k: any) => ({
-            id: k.id,
-            label: k.label || '',
-            status: k.status || 'untested',
-            lastError: k.lastError || '',
-            hint: k.key ? '••••' + String(k.key).slice(-4) : '',
-            isActive: !!agent.activeGroqKeyId && k.id === agent.activeGroqKeyId
-        }));
-    }
-    // Don't ship large base64 voice notes / attachments to the client — flag them instead
-    if (agent && Array.isArray(agent.knowledgeBase)) {
-        agent.knowledgeBase = agent.knowledgeBase.map((e: any) => {
-            const { audio, media, ...rest } = e;
-            const isDataUrl = typeof media === 'string' && media.startsWith('data:');
-            return {
-                ...rest,
-                hasAudio: !!audio,
-                hasMedia: !!media,
-                media: isDataUrl ? undefined : media // keep plain URLs, strip base64
-            };
-        });
-    }
-    return agent;
-};
-
-// Extract plain text from an uploaded knowledge file (txt/md/json/csv/pdf/docx)
-const extractDocumentText = async (name: string, mimeType: string, buffer: Buffer): Promise<string> => {
-    const ext = (name.split('.').pop() || '').toLowerCase();
-    const mt = (mimeType || '').toLowerCase();
-
-    if (ext === 'pdf' || mt.includes('pdf')) {
-        const { PDFParse } = await import('pdf-parse');
-        const parser = new PDFParse({ data: new Uint8Array(buffer) });
-        const result = await parser.getText();
-        return result.text || '';
-    }
-    if (ext === 'docx' || mt.includes('officedocument.wordprocessingml')) {
-        const mammothMod: any = await import('mammoth');
-        const mammoth = mammothMod.default || mammothMod;
-        const result = await mammoth.extractRawText({ buffer });
-        return result.value || '';
-    }
-    if (ext === 'json' || mt.includes('json')) {
-        try { return JSON.stringify(JSON.parse(buffer.toString('utf8')), null, 2); }
-        catch { return buffer.toString('utf8'); }
-    }
-    // txt, md, csv, and any other text-like file
-    return buffer.toString('utf8');
-};
+// maskAgent / extractDocumentText and the knowledge/document mutations live in services/agentService.ts
+// (shared with the integration API).
 
 app.get('/api/aiagent', authenticateToken, async (req: any, res) => {
     try {
@@ -1036,13 +1001,7 @@ app.put('/api/aiagent/toggle', authenticateToken, async (req: any, res) => {
         const ownerId = resolveAgentOwner(req, sid);
         if (ownerId === null) return res.status(403).json({ error: 'Access denied' });
         // Auto-create the agent (with schema defaults) if the user toggles before saving settings.
-        const existing = await storage.getItem('aiagent', { userId: ownerId, sessionId: sid })
-            || { userId: ownerId, sessionId: sid };
-
-        if (isActive !== undefined) existing.isActive = isActive;
-        if (fallbackToAI !== undefined) existing.fallbackToAI = fallbackToAI;
-
-        const saved = await storage.saveItem('aiagent', existing);
+        const saved = await setAgentFields(ownerId, sid, { isActive, fallbackToAI });
         res.json(maskAgent(saved));
     } catch (e: any) {
         console.error('[AI Agent] Toggle error:', e);
@@ -1058,16 +1017,9 @@ app.post('/api/aiagent/knowledge', authenticateToken, async (req: any, res) => {
         const ownerId = resolveAgentOwner(req, sid);
         if (ownerId === null) return res.status(403).json({ error: 'Access denied' });
 
-        const { v4: uuidv4 } = await import('uuid');
-        const entry = { id: uuidv4(), question, answer };
-
-        // Auto-create the agent if it doesn't exist yet, so knowledge can be added
+        // Auto-creates the agent if it doesn't exist yet, so knowledge can be added
         // even before the user presses "Save settings".
-        const existing = await storage.getItem('aiagent', { userId: ownerId, sessionId: sid })
-            || { userId: ownerId, sessionId: sid, knowledgeBase: [] };
-
-        existing.knowledgeBase = [...(existing.knowledgeBase || []), entry];
-        const saved = await storage.saveItem('aiagent', existing);
+        const { saved } = await addKnowledgeEntry(ownerId, sid, { question, answer });
         res.json(maskAgent(saved));
     } catch (e: any) {
         console.error('[AI Agent] Knowledge add error:', e);
@@ -1080,13 +1032,9 @@ app.delete('/api/aiagent/knowledge/:entryId', authenticateToken, async (req: any
         const sessionId = req.query.sessionId || null;
         const ownerId = resolveAgentOwner(req, sessionId);
         if (ownerId === null) return res.status(403).json({ error: 'Access denied' });
-        const existing = await storage.getItem('aiagent', { userId: ownerId, sessionId });
-        if (!existing) return res.status(404).json({ error: 'AI Agent not configured yet' });
-
-        existing.knowledgeBase = (existing.knowledgeBase || []).filter((k: any) => k.id !== req.params.entryId);
-        existing._id = existing._id;
-        const saved = await storage.saveItem('aiagent', existing);
-        res.json(maskAgent(saved));
+        const result = await removeKnowledgeEntry(ownerId, sessionId, req.params.entryId);
+        if (!result) return res.status(404).json({ error: 'AI Agent not configured yet' });
+        res.json(maskAgent(result.saved));
     } catch (e: any) {
         console.error('[AI Agent] Knowledge delete error:', e);
         res.status(500).json({ error: e.message });
@@ -1106,19 +1054,12 @@ app.post('/api/aiagent/voice', authenticateToken, async (req: any, res) => {
             return res.status(400).json({ error: 'التسجيل طويل جداً (الحد ~2MB، حوالي دقيقة).' });
         }
 
-        const { v4: uuidv4 } = await import('uuid');
-        const entry = {
-            id: uuidv4(),
+        const { saved } = await addKnowledgeEntry(ownerId, sid, {
             question: String(question),
             answer: String(answer || ''),
             audio: String(audio),
             audioMime: String(audioMime || 'audio/ogg')
-        };
-
-        const existing = await storage.getItem('aiagent', { userId: ownerId, sessionId: sid })
-            || { userId: ownerId, sessionId: sid, knowledgeBase: [] };
-        existing.knowledgeBase = [...(existing.knowledgeBase || []), entry];
-        const saved = await storage.saveItem('aiagent', existing);
+        });
         res.json(maskAgent(saved));
     } catch (e: any) {
         console.error('[AI Agent] Voice add error:', e);
@@ -1148,15 +1089,9 @@ app.put('/api/aiagent/knowledge/:entryId', authenticateToken, async (req: any, r
         const sid = sessionId || null;
         const ownerId = resolveAgentOwner(req, sid);
         if (ownerId === null) return res.status(403).json({ error: 'Access denied' });
-        const existing = await storage.getItem('aiagent', { userId: ownerId, sessionId: sid });
-        if (!existing) return res.status(404).json({ error: 'Not found' });
-        existing.knowledgeBase = (existing.knowledgeBase || []).map((e: any) =>
-            e.id === req.params.entryId
-                ? { ...e, question: question !== undefined ? String(question) : e.question, answer: answer !== undefined ? String(answer) : e.answer }
-                : e
-        );
-        const saved = await storage.saveItem('aiagent', existing);
-        res.json(maskAgent(saved));
+        const result = await updateKnowledgeEntry(ownerId, sid, req.params.entryId, { question, answer });
+        if (!result) return res.status(404).json({ error: 'Not found' });
+        res.json(maskAgent(result.saved));
     } catch (e: any) {
         console.error('[AI Agent] Knowledge edit error:', e);
         res.status(500).json({ error: e.message });
@@ -1173,18 +1108,13 @@ app.post('/api/aiagent/attachment', authenticateToken, async (req: any, res) => 
         if (ownerId === null) return res.status(403).json({ error: 'Access denied' });
         if (String(media).length > 7_000_000) return res.status(400).json({ error: 'الملف كبير جداً (الحد ~5MB).' });
 
-        const { v4: uuidv4 } = await import('uuid');
-        const entry = {
-            id: uuidv4(),
+        const { saved } = await addKnowledgeEntry(ownerId, sid, {
             question: String(question),
             answer: String(answer || ''),
             media: String(media),
             mediaType: String(mediaType),
             fileName: String(fileName || '')
-        };
-        const existing = await storage.getItem('aiagent', { userId: ownerId, sessionId: sid }) || { userId: ownerId, sessionId: sid, knowledgeBase: [] };
-        existing.knowledgeBase = [...(existing.knowledgeBase || []), entry];
-        const saved = await storage.saveItem('aiagent', existing);
+        });
         res.json(maskAgent(saved));
     } catch (e: any) {
         console.error('[AI Agent] Attachment add error:', e);
@@ -1216,34 +1146,10 @@ app.post('/api/aiagent/document', authenticateToken, async (req: any, res) => {
         if (ownerId === null) return res.status(403).json({ error: 'Access denied' });
         if (!name || !dataBase64) return res.status(400).json({ error: 'Missing file data' });
 
-        const raw = String(dataBase64);
-        const base64 = raw.includes(',') ? raw.split(',')[1] : raw;
-        const buffer = Buffer.from(base64, 'base64');
-
-        let text = '';
-        try {
-            text = await extractDocumentText(name, mimeType || '', buffer);
-        } catch (parseErr: any) {
-            console.error('[Doc] parse error:', parseErr?.message);
-            return res.status(400).json({ error: 'تعذّر قراءة الملف. تأكد أنه صالح وغير محمي بكلمة مرور.' });
-        }
-
-        text = (text || '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-        if (!text) return res.status(400).json({ error: 'الملف لا يحتوي على نص قابل للقراءة (قد يكون صورة ممسوحة).' });
-
-        const MAX = 25000;
-        const truncated = text.length > MAX;
-        if (truncated) text = text.slice(0, MAX);
-
-        const { v4: uuidv4 } = await import('uuid');
-        const entry = { id: uuidv4(), name: String(name).slice(0, 200), content: text, chars: text.length };
-
-        const existing = await storage.getItem('aiagent', { userId: ownerId, sessionId: sid })
-            || { userId: ownerId, sessionId: sid, documents: [] };
-        existing.documents = [...(existing.documents || []), entry];
-        const saved = await storage.saveItem('aiagent', existing);
+        const { saved, truncated } = await addDocument(ownerId, sid, { name, mimeType, dataBase64 });
         res.json({ agent: maskAgent(saved), truncated });
     } catch (e: any) {
+        if (e instanceof AgentError) return res.status(400).json({ error: e.message });
         console.error('[AI Agent] Document add error:', e);
         res.status(500).json({ error: e.message });
     }
@@ -1254,11 +1160,9 @@ app.delete('/api/aiagent/document/:docId', authenticateToken, async (req: any, r
         const sessionId = req.query.sessionId || null;
         const ownerId = resolveAgentOwner(req, sessionId);
         if (ownerId === null) return res.status(403).json({ error: 'Access denied' });
-        const existing = await storage.getItem('aiagent', { userId: ownerId, sessionId });
-        if (!existing) return res.status(404).json({ error: 'Not found' });
-        existing.documents = (existing.documents || []).filter((d: any) => d.id !== req.params.docId);
-        const saved = await storage.saveItem('aiagent', existing);
-        res.json(maskAgent(saved));
+        const result = await removeDocument(ownerId, sessionId, req.params.docId);
+        if (!result) return res.status(404).json({ error: 'Not found' });
+        res.json(maskAgent(result.saved));
     } catch (e: any) {
         console.error('[AI Agent] Document delete error:', e);
         res.status(500).json({ error: e.message });
@@ -2382,8 +2286,9 @@ io.on('connection', (socket) => {
     const isAdmin = socket.data.user.role === 'admin';
     console.log(`User connected: ${userId}`);
 
-    // Join user room for private updates
+    // Join user room for private updates (admins also get every device's status changes)
     socket.join(`user:${userId}`);
+    if (isAdmin) socket.join('admins');
 
     // List Sessions (admins see ALL sessions; regular users see only their own)
     socket.on('list-sessions', async () => {
@@ -2399,6 +2304,10 @@ io.on('connection', (socket) => {
             id: s.id,
             name: s.name,
             status: s.engine.currentStatus,
+            // Current QR (refreshed every ~20s while linking), so any open page can show it even if it
+            // missed the 'session-qr' event; lastError explains an IDLE/ERROR state (QR_EXPIRED, 405, ...)
+            qr: s.engine.currentStatus === 'QR' ? s.engine.liveState.qr : null,
+            lastError: s.engine.liveState.lastError,
             userId: s.userId,
             ownerName: isAdmin ? (ownerMap[s.userId] || '—') : undefined,
             webhookUrl: s.webhookUrl,
@@ -2410,18 +2319,11 @@ io.on('connection', (socket) => {
     // Create Session (enforce per-user session limit for non-admins)
     socket.on('create-session', async ({ name }, callback) => {
         try {
-            if (!isAdmin) {
-                const me = await storage.getItem('users', { _id: userId });
-                let limit = Number(me?.maxSessions) || 0;
-                if (me?.planId) {
-                    const plan = await storage.getItem('plans', { _id: me.planId });
-                    if (plan) limit = Number(plan.maxSessions) || 0;
-                }
-                if (limit > 0 && SessionService.getUserSessions(userId).length >= limit) {
-                    const msg = `وصلت للحد الأقصى من الأجهزة في باقتك (${limit}). قم بترقية الباقة لإضافة المزيد.`;
-                    if (typeof callback === 'function') callback({ error: msg });
-                    return;
-                }
+            const { allowed, limit } = await SessionService.checkSessionLimit(userId, isAdmin);
+            if (!allowed) {
+                const msg = `وصلت للحد الأقصى من الأجهزة في باقتك (${limit}). قم بترقية الباقة لإضافة المزيد.`;
+                if (typeof callback === 'function') callback({ error: msg });
+                return;
             }
 
             const sessionId = await SessionService.createSession(userId, name);
@@ -2481,8 +2383,16 @@ io.on('connection', (socket) => {
 // ---------------------------------------------------------
 // KEEP-ALIVE MECHANISM (Prevent Render Free Tier Sleep)
 // ---------------------------------------------------------
-// Render automatically sets RENDER_EXTERNAL_URL (e.g., https://my-app.onrender.com)
-const SELF_URL = process.env.RENDER_EXTERNAL_URL || process.env.VITE_API_URL || `http://localhost:${PORT}`;
+// Render automatically sets RENDER_EXTERNAL_URL (e.g., https://my-app.onrender.com).
+// On Hostinger/other hosts set PUBLIC_URL (e.g. https://whatsapp.saasegypt.com): a ping to
+// localhost never reaches the host's proxy, so it doesn't count as traffic for idle shutdowns.
+const SELF_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || process.env.VITE_API_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
+
+// Safety net: one stray rejected promise (e.g. a MongoDB hiccup inside a WhatsApp event handler)
+// must not crash the process, which would disconnect every device at once.
+process.on('unhandledRejection', (reason) => {
+    console.error('[Process] Unhandled promise rejection (server kept running):', reason);
+});
 
 // Ping self every 5 minutes (300,000 ms) to stay active
 // Render Free Tier sleeps after 15 mins of inactivity.
@@ -2506,6 +2416,15 @@ setInterval(() => {
 app.get('/api/health-check', (req, res) => {
     res.status(200).send('OK');
 });
+
+// SPA fallback for the bundled dashboard (client-side routes like /sessions/123).
+// Registered last so every /api route and socket.io keep priority.
+if (SERVE_FRONTEND) {
+    app.use((req: any, res: any, next: any) => {
+        if (req.method !== 'GET' || req.path.startsWith('/api') || req.path.startsWith('/socket.io')) return next();
+        res.sendFile(path.join(FRONTEND_DIR, 'index.html'));
+    });
+}
 
 // ---------------------------------------------------------
 // GRACEFUL SHUTDOWN (Render sends SIGTERM on every deploy/restart)

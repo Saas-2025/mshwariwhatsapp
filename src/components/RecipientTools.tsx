@@ -3,7 +3,7 @@ import * as XLSX from 'xlsx';
 import { Users, FileSpreadsheet, FileDown, X, Search, CheckSquare, Square } from 'lucide-react';
 import { catColor, Category } from '../lib/categories';
 
-const baseUrl = () => (import.meta.env.VITE_API_URL || 'http://localhost:3050').replace(/\/$/, '');
+const baseUrl = () => (import.meta.env.VITE_API_URL || window.location.origin).replace(/\/$/, '');
 const authH = () => ({ Authorization: `Bearer ${localStorage.getItem('token')}` });
 
 interface Recipient { remoteJid: string; number: string; name: string; categoryId: string; }

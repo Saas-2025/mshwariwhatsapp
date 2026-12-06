@@ -12,7 +12,7 @@ interface FbConfig {
   isActive: boolean;
 }
 
-const apiBase = () => (import.meta.env.VITE_API_URL?.replace(/\/$/, '') || `${window.location.protocol}//${window.location.hostname}:3050`);
+const apiBase = () => (import.meta.env.VITE_API_URL || window.location.origin).replace(/\/$/, '');
 const authHeaders = () => ({ 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('token')}` });
 
 const FacebookPanel: React.FC<{ sessionId: string }> = ({ sessionId }) => {

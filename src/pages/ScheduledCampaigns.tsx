@@ -4,7 +4,7 @@ import RecipientTools from '../components/RecipientTools';
 import { exportExcel, exportPDF } from '../lib/exporters';
 
 const getApiUrl = () => {
-    let url = import.meta.env.VITE_API_URL || 'http://localhost:3050';
+    let url = import.meta.env.VITE_API_URL || window.location.origin;
     if (url.endsWith('/')) url = url.slice(0, -1);
     return url;
 };
