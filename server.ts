@@ -2286,8 +2286,9 @@ io.on('connection', (socket) => {
     const isAdmin = socket.data.user.role === 'admin';
     console.log(`User connected: ${userId}`);
 
-    // Join user room for private updates
+    // Join user room for private updates (admins also get every device's status changes)
     socket.join(`user:${userId}`);
+    if (isAdmin) socket.join('admins');
 
     // List Sessions (admins see ALL sessions; regular users see only their own)
     socket.on('list-sessions', async () => {
@@ -2378,8 +2379,16 @@ io.on('connection', (socket) => {
 // ---------------------------------------------------------
 // KEEP-ALIVE MECHANISM (Prevent Render Free Tier Sleep)
 // ---------------------------------------------------------
-// Render automatically sets RENDER_EXTERNAL_URL (e.g., https://my-app.onrender.com)
-const SELF_URL = process.env.RENDER_EXTERNAL_URL || process.env.VITE_API_URL || `http://localhost:${PORT}`;
+// Render automatically sets RENDER_EXTERNAL_URL (e.g., https://my-app.onrender.com).
+// On Hostinger/other hosts set PUBLIC_URL (e.g. https://whatsapp.saasegypt.com): a ping to
+// localhost never reaches the host's proxy, so it doesn't count as traffic for idle shutdowns.
+const SELF_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || process.env.VITE_API_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
+
+// Safety net: one stray rejected promise (e.g. a MongoDB hiccup inside a WhatsApp event handler)
+// must not crash the process, which would disconnect every device at once.
+process.on('unhandledRejection', (reason) => {
+    console.error('[Process] Unhandled promise rejection (server kept running):', reason);
+});
 
 // Ping self every 5 minutes (300,000 ms) to stay active
 // Render Free Tier sleeps after 15 mins of inactivity.

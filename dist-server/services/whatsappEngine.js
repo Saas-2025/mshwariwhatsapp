@@ -12,7 +12,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { storage } from './storage.js';
 import { AutoReplyService } from './autoReplyService.js';
 import { useMongoDBAuthState } from './mongoAuth.js';
-import { AuthState, Message, AIAgent, ChatLog } from '../models/index.js';
+import { AuthState, Message, AIAgent, ChatLog, Session } from '../models/index.js';
 import { getAIResponse, analyzeSentiment, summarizeHandoff, hasAIKey } from './aiService.js';
 import { transcodeToOggOpus, transcodeToWav } from './audio.js';
 import { saveMedia, MEDIA_MAX_BYTES, defaultFileName } from './mediaStore.js';
@@ -32,11 +32,19 @@ const HUMAN_TAKEOVER_MINUTES = Number(process.env.HUMAN_TAKEOVER_MINUTES) || 60;
 const DELAY_SCALE = Number.isFinite(Number(process.env.ENGINE_DELAY_SCALE)) && process.env.ENGINE_DELAY_SCALE !== undefined && process.env.ENGINE_DELAY_SCALE !== ''
     ? Number(process.env.ENGINE_DELAY_SCALE) : 1;
 const humanDelay = (ms) => new Promise(r => setTimeout(r, Math.max(0, ms * DELAY_SCALE)));
+// Session lease: the server instance that owns a session writes a heartbeat to its DB document.
+// Another instance takes a session over only when that heartbeat is stale (the owner is gone),
+// so two instances on the same MongoDB never keep kicking each other off WhatsApp (440).
+const LEASE_INTERVAL_MS = Number(process.env.SESSION_LEASE_INTERVAL_MS) || 60000;
+const LEASE_STALE_MS = LEASE_INTERVAL_MS * 3;
 export class WhatsAppEngine {
     userId;
     sessionId;
     instanceId;
+    // CONNECTING = a socket is starting or a reconnect is scheduled (the device is still linked)
     status = 'IDLE';
+    reconnectTimer = null;
+    leaseTimer = null;
     sock = null;
     retryCount = 0;
     conflictCount = 0;
@@ -101,6 +109,7 @@ export class WhatsAppEngine {
      */
     async resetSocket() {
         this.generation++;
+        this.clearReconnect();
         const old = this.sock;
         this.sock = null;
         this.status = 'IDLE';
@@ -112,6 +121,131 @@ export class WhatsAppEngine {
         }
         catch { /* ignore */ }
         this.setLive({ status: 'IDLE', qr: null, pairingCode: null });
+    }
+    // ---------------------------------------------------------------------------------------
+    // Session ownership (lease) and reconnect scheduling
+    // ---------------------------------------------------------------------------------------
+    clearReconnect() {
+        if (this.reconnectTimer)
+            clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+    }
+    /** True if this instance owns the session (or nobody has claimed it yet). */
+    async ownsSession() {
+        try {
+            const doc = await Session.findOne({ id: this.sessionId }, { instanceId: 1, status: 1 }).lean();
+            if (!doc || doc.status === 'TERMINATED')
+                return false; // deleted, or replaced by a duplicate
+            return !doc.instanceId || doc.instanceId === this.instanceId;
+        }
+        catch (err) {
+            console.error(`[Engine] Ownership check failed for ${this.sessionId}:`, err?.message || err);
+            return true; // a DB hiccup must not drop the device: keep trying
+        }
+    }
+    /** Make this instance the session's owner (newest start wins). */
+    async claimSession() {
+        try {
+            await Session.updateOne({ id: this.sessionId }, { $set: { instanceId: this.instanceId, ownerHeartbeatAt: new Date() } });
+        }
+        catch (err) {
+            console.error(`[Engine] Failed to claim ${this.sessionId}:`, err?.message || err);
+        }
+    }
+    /**
+     * Another server instance owns this session: close our socket WITHOUT logging out or wiping
+     * auth data, and without marking the session DISCONNECTED in the DB (the owner is using it).
+     * The lease timer keeps watching and takes over if the owner disappears.
+     */
+    async stopAsNonOwner(reason) {
+        console.warn(`[Engine] ${this.sessionId}: ${reason}. Stopping this copy (no logout).`);
+        this.generation++; // ignore late events from the current socket
+        this.clearReconnect();
+        if (this.connectionStabilityTimeout)
+            clearTimeout(this.connectionStabilityTimeout);
+        const old = this.sock;
+        this.sock = null;
+        try {
+            if (old)
+                await old.end(undefined);
+        }
+        catch { /* ignore */ }
+        this.status = 'IDLE';
+        this.setLive({ status: 'IDLE', qr: null, pairingCode: null });
+    }
+    /** Reconnect after `delay`, unless another instance took the session over meanwhile. Never gives up. */
+    scheduleReconnect(delay, onQR, onConnected, onError) {
+        this.clearReconnect();
+        this.status = 'CONNECTING';
+        this.setLive({ status: 'CONNECTING', qr: null, pairingCode: null });
+        console.log(`[Engine] Reconnecting ${this.sessionId} in ${Math.round(delay / 1000)}s...`);
+        this.reconnectTimer = setTimeout(async () => {
+            this.reconnectTimer = null;
+            if (this.isShuttingDown)
+                return;
+            try {
+                if (!(await this.ownsSession())) {
+                    await this.stopAsNonOwner('another server instance took over this session');
+                    return;
+                }
+                await this.startSession(onQR, onConnected, onError, { reconnect: true });
+            }
+            catch (err) {
+                // e.g. MongoDB briefly unreachable: try again later instead of leaving the device offline
+                const next = Math.min(Math.pow(2, this.retryCount) * 1000, 60000);
+                this.retryCount++;
+                console.error(`[Engine] Reconnect of ${this.sessionId} failed (${err?.message || err}).`);
+                this.scheduleReconnect(next, onQR, onConnected, onError);
+            }
+        }, delay);
+    }
+    /** Heartbeat while we own the session; take it over when the owning instance is gone. */
+    startLease(onQR, onConnected, onError) {
+        if (this.leaseTimer)
+            return;
+        this.leaseTimer = setInterval(() => {
+            this.leaseTick(onQR, onConnected, onError).catch(err => console.error(`[Engine] Lease check failed for ${this.sessionId}:`, err?.message || err));
+        }, LEASE_INTERVAL_MS);
+        this.leaseTimer.unref?.();
+    }
+    stopLease() {
+        if (this.leaseTimer)
+            clearInterval(this.leaseTimer);
+        this.leaseTimer = null;
+    }
+    async leaseTick(onQR, onConnected, onError) {
+        if (this.isShuttingDown)
+            return;
+        const doc = await Session.findOne({ id: this.sessionId }, { instanceId: 1, ownerHeartbeatAt: 1, status: 1 }).lean();
+        if (!doc) {
+            this.stopLease();
+            return;
+        } // session deleted
+        if (!doc.instanceId || doc.instanceId === this.instanceId) {
+            await Session.updateOne({ id: this.sessionId, instanceId: doc.instanceId ?? null }, { $set: { instanceId: this.instanceId, ownerHeartbeatAt: new Date() } });
+            return;
+        }
+        // Another instance owns it
+        if (this.sock)
+            await this.stopAsNonOwner('another server instance owns this session');
+        const last = doc.ownerHeartbeatAt ? new Date(doc.ownerHeartbeatAt).getTime() : 0;
+        if (doc.status !== 'CONNECTED' || Date.now() - last < LEASE_STALE_MS)
+            return;
+        // The owner stopped heart-beating: take over atomically (only one waiting instance wins)
+        const res = await Session.updateOne({ id: this.sessionId, instanceId: doc.instanceId, ownerHeartbeatAt: doc.ownerHeartbeatAt ?? null }, { $set: { instanceId: this.instanceId, ownerHeartbeatAt: new Date() } });
+        if (res.modifiedCount !== 1)
+            return;
+        console.warn(`[Engine] ${this.sessionId}: owner instance stopped responding, taking the session over.`);
+        this.retryCount = 0;
+        this.conflictCount = 0;
+        this.scheduleReconnect(0, onQR, onConnected, onError);
+    }
+    /** On shutdown: let a waiting instance take over right away instead of after the stale timeout. */
+    async releaseLease() {
+        try {
+            await Session.updateOne({ id: this.sessionId, instanceId: this.instanceId }, { $set: { ownerHeartbeatAt: new Date(0) } });
+        }
+        catch { /* best effort */ }
     }
     // Auth path is no longer needed but we keep folder logic just in case or remove if safe
     getAuthPath() {
@@ -131,7 +265,9 @@ export class WhatsAppEngine {
                 onConnected();
             return;
         }
-        this.status = 'QR';
+        const isReconnect = !!options?.reconnect;
+        this.clearReconnect(); // a manual start replaces a pending automatic reconnect
+        this.status = 'CONNECTING';
         const gen = ++this.generation;
         this.pairingRequested = false;
         this.setLive({ status: 'CONNECTING', lastError: null });
@@ -150,6 +286,11 @@ export class WhatsAppEngine {
             // Use MongoDB Auth Adapter
             const { state, saveCreds, flush } = await useMongoDBAuthState(this.sessionId);
             this.flushAuth = flush;
+            // A fresh start (server boot, "ربط الجهاز", integration API) claims the session for this
+            // instance; automatic reconnects only continue a claim we already hold.
+            if (!isReconnect)
+                await this.claimSession();
+            this.startLease(onQR, onConnected, onError);
             // Create Socket
             this.sock = makeWASocket({
                 auth: state,
@@ -193,136 +334,144 @@ export class WhatsAppEngine {
             });
             // Handle Connection Updates
             this.sock.ev.on('connection.update', async (update) => {
-                if (gen !== this.generation)
-                    return; // stale socket (replaced via resetSocket)
-                const { connection, lastDisconnect, qr } = update;
-                if (qr) {
-                    if (this.pairingPhone && !this.sock?.authState?.creds?.registered) {
-                        // Pairing-code linking: ask WhatsApp for an 8-char code instead of showing the QR
-                        if (!this.pairingRequested) {
-                            this.pairingRequested = true;
-                            try {
-                                const code = await this.sock.requestPairingCode(this.pairingPhone);
-                                console.log(`[Engine] Pairing code generated for ${this.sessionId}`);
-                                if (gen === this.generation)
-                                    this.setLive({ status: 'PAIRING', pairingCode: code, qr: null });
-                            }
-                            catch (e) {
-                                this.pairingRequested = false;
-                                console.error(`[Engine] requestPairingCode failed for ${this.sessionId}:`, e?.message || e);
-                                if (gen === this.generation)
-                                    this.setLive({ status: 'ERROR', lastError: 'PAIRING_FAILED: ' + (e?.message || 'unknown') });
-                            }
-                        }
-                    }
-                    else {
-                        console.log(`[Engine] QR Code generated for ${this.sessionId}`);
-                        const qrDataUrl = `data:image/png;base64,${qr}`;
-                        this.setLive({ status: 'QR', qr, pairingCode: null });
-                        onQR(qrDataUrl);
-                    }
-                }
-                if (connection === 'open') {
-                    console.log(`[Engine] Session ${this.sessionId} is now CONNECTED.`);
-                    // -----------------------------------------------------
-                    // UNIQUE SESSION ENFORCEMENT (One Number Policy)
-                    // -----------------------------------------------------
-                    const userJid = this.sock?.user?.id;
-                    const phoneNumber = userJid ? userJid.split(':')[0] : null;
-                    if (phoneNumber) {
-                        console.log(`[Engine] Verifying uniqueness for number: ${phoneNumber}`);
-                        await storage.saveItem('sessions', {
-                            id: this.sessionId,
-                            instanceId: this.instanceId,
-                            userId: this.userId,
-                            phoneNumber: phoneNumber,
-                            status: 'CONNECTED',
-                            updatedAt: new Date()
-                        });
-                        const allSessions = await storage.getItems('sessions', { phoneNumber });
-                        const duplicates = allSessions.filter(s => s.id !== this.sessionId && s.status !== 'TERMINATED');
-                        if (duplicates.length > 0) {
-                            console.warn(`[Engine] SECURITY ALERT: Found ${duplicates.length} duplicate sessions for number ${phoneNumber}. Terminating them.`);
-                            for (const dup of duplicates) {
-                                console.log(`[Engine] Killing duplicate session: ${dup.id}`);
-                                await storage.saveItem('sessions', { id: dup.id, status: 'TERMINATED' });
-                            }
-                        }
-                    }
-                    this.status = 'CONNECTED';
-                    this.pairingPhone = null;
-                    const me = this.sock?.user || {};
-                    this.setLive({
-                        status: 'CONNECTED', qr: null, pairingCode: null, lastError: null, lastSeenAt: new Date(),
-                        phone: phoneNumber ? String(phoneNumber).split('@')[0].replace(/\D/g, '') : this.live.phone,
-                        pushName: me.name || me.notify || this.sock?.authState?.creds?.me?.name || this.live.pushName
-                    });
-                    if (this.connectionStabilityTimeout)
-                        clearTimeout(this.connectionStabilityTimeout);
-                    this.connectionStabilityTimeout = setTimeout(() => {
-                        this.retryCount = 0;
-                        console.log(`[Engine] Session ${this.sessionId} connection stabilized. Retry count reset.`);
-                    }, 15000);
-                    onConnected();
-                }
-                else if (connection === 'close') {
-                    const reason = lastDisconnect?.error?.output?.statusCode;
-                    console.log(`[Engine] Connection closed for ${this.sessionId}. Reason: ${reason}`);
-                    // Closed on purpose for a process restart: don't reconnect and don't wipe auth data
-                    if (this.isShuttingDown) {
-                        this.sock = null;
-                        this.status = 'IDLE';
-                        if (this.connectionStabilityTimeout)
-                            clearTimeout(this.connectionStabilityTimeout);
-                        return;
-                    }
-                    if (this.status !== 'ERROR') {
-                        this.status = 'IDLE';
-                    }
-                    this.sock = null;
-                    if (this.connectionStabilityTimeout)
-                        clearTimeout(this.connectionStabilityTimeout);
-                    const isConflict = reason === 440;
-                    const isInvalidSession = reason === 405 || reason === 401 || reason === DisconnectReason.loggedOut;
-                    let shouldReconnect = !isInvalidSession;
-                    if (isConflict) {
-                        this.conflictCount++;
-                        console.warn(`[Engine] CONFLICT detected for ${this.sessionId} (Count: ${this.conflictCount}).`);
-                        if (this.conflictCount > 3) {
-                            shouldReconnect = false;
-                        }
-                        else {
-                            await new Promise(resolve => setTimeout(resolve, 3000));
-                            const currentSession = await storage.getItem('sessions', { id: this.sessionId });
-                            const isOwner = currentSession?.instanceId === this.instanceId;
-                            if (!isOwner || !currentSession || currentSession.status === 'TERMINATED' || currentSession.status === 'DISCONNECTED') {
-                                shouldReconnect = false;
-                            }
-                            else {
-                                const phoneNumber = currentSession.phoneNumber;
-                                if (phoneNumber) {
-                                    const allSessions = await storage.getItems('sessions', { phoneNumber });
-                                    const newerActive = allSessions.find(s => s.id !== this.sessionId && s.status === 'CONNECTED');
-                                    if (newerActive)
-                                        shouldReconnect = false;
+                // Errors here must never become unhandled rejections: Node would crash the whole
+                // server and disconnect every device.
+                try {
+                    if (gen !== this.generation)
+                        return; // stale socket (replaced via resetSocket)
+                    const { connection, lastDisconnect, qr } = update;
+                    if (qr) {
+                        if (this.pairingPhone && !this.sock?.authState?.creds?.registered) {
+                            // Pairing-code linking: ask WhatsApp for an 8-char code instead of showing the QR
+                            if (!this.pairingRequested) {
+                                this.pairingRequested = true;
+                                try {
+                                    const code = await this.sock.requestPairingCode(this.pairingPhone);
+                                    console.log(`[Engine] Pairing code generated for ${this.sessionId}`);
+                                    this.status = 'QR'; // waiting for the user to link (pairing code instead of a QR)
+                                    if (gen === this.generation)
+                                        this.setLive({ status: 'PAIRING', pairingCode: code, qr: null });
+                                }
+                                catch (e) {
+                                    this.pairingRequested = false;
+                                    console.error(`[Engine] requestPairingCode failed for ${this.sessionId}:`, e?.message || e);
+                                    if (gen === this.generation)
+                                        this.setLive({ status: 'ERROR', lastError: 'PAIRING_FAILED: ' + (e?.message || 'unknown') });
                                 }
                             }
                         }
+                        else {
+                            console.log(`[Engine] QR Code generated for ${this.sessionId}`);
+                            this.status = 'QR';
+                            const qrDataUrl = `data:image/png;base64,${qr}`;
+                            this.setLive({ status: 'QR', qr, pairingCode: null });
+                            onQR(qrDataUrl);
+                        }
                     }
-                    if (shouldReconnect) {
-                        const delay = isConflict ? 20000 : Math.min(Math.pow(2, this.retryCount) * 1000, 30000);
-                        this.retryCount++;
-                        this.setLive({ status: 'CONNECTING', qr: null, pairingCode: null });
-                        setTimeout(() => this.startSession(onQR, onConnected), delay);
+                    if (connection === 'open') {
+                        // Another instance may have claimed the session while we were connecting
+                        if (!(await this.ownsSession())) {
+                            await this.stopAsNonOwner('connected, but another server instance has claimed this session');
+                            return;
+                        }
+                        console.log(`[Engine] Session ${this.sessionId} is now CONNECTED.`);
+                        // -----------------------------------------------------
+                        // UNIQUE SESSION ENFORCEMENT (One Number Policy)
+                        // -----------------------------------------------------
+                        const userJid = this.sock?.user?.id;
+                        const phoneNumber = userJid ? userJid.split(':')[0] : null;
+                        if (phoneNumber) {
+                            console.log(`[Engine] Verifying uniqueness for number: ${phoneNumber}`);
+                            await storage.saveItem('sessions', {
+                                id: this.sessionId,
+                                instanceId: this.instanceId,
+                                ownerHeartbeatAt: new Date(),
+                                userId: this.userId,
+                                phoneNumber: phoneNumber,
+                                status: 'CONNECTED',
+                                updatedAt: new Date()
+                            });
+                            const allSessions = await storage.getItems('sessions', { phoneNumber });
+                            const duplicates = allSessions.filter(s => s.id !== this.sessionId && s.status !== 'TERMINATED');
+                            if (duplicates.length > 0) {
+                                console.warn(`[Engine] SECURITY ALERT: Found ${duplicates.length} duplicate sessions for number ${phoneNumber}. Terminating them.`);
+                                for (const dup of duplicates) {
+                                    console.log(`[Engine] Killing duplicate session: ${dup.id}`);
+                                    await storage.saveItem('sessions', { id: dup.id, status: 'TERMINATED' });
+                                }
+                            }
+                        }
+                        this.status = 'CONNECTED';
+                        this.pairingPhone = null;
+                        const me = this.sock?.user || {};
+                        this.setLive({
+                            status: 'CONNECTED', qr: null, pairingCode: null, lastError: null, lastSeenAt: new Date(),
+                            phone: phoneNumber ? String(phoneNumber).split('@')[0].replace(/\D/g, '') : this.live.phone,
+                            pushName: me.name || me.notify || this.sock?.authState?.creds?.me?.name || this.live.pushName
+                        });
+                        if (this.connectionStabilityTimeout)
+                            clearTimeout(this.connectionStabilityTimeout);
+                        this.connectionStabilityTimeout = setTimeout(() => {
+                            this.retryCount = 0;
+                            this.conflictCount = 0;
+                            console.log(`[Engine] Session ${this.sessionId} connection stabilized. Retry counters reset.`);
+                        }, 15000);
+                        onConnected();
                     }
-                    else {
-                        this.status = 'ERROR';
-                        this.setLive({ status: reason === 440 ? 'ERROR' : 'DISCONNECTED', qr: null, pairingCode: null, lastError: String(reason || 'stopped') });
-                        if (reason !== 440)
+                    else if (connection === 'close') {
+                        const reason = lastDisconnect?.error?.output?.statusCode;
+                        console.log(`[Engine] Connection closed for ${this.sessionId}. Reason: ${reason}`);
+                        // Closed on purpose for a process restart: don't reconnect and don't wipe auth data
+                        if (this.isShuttingDown) {
+                            this.sock = null;
+                            this.status = 'IDLE';
+                            if (this.connectionStabilityTimeout)
+                                clearTimeout(this.connectionStabilityTimeout);
+                            return;
+                        }
+                        this.sock = null;
+                        if (this.connectionStabilityTimeout)
+                            clearTimeout(this.connectionStabilityTimeout);
+                        // 401: the phone (or WhatsApp) removed this linked device. The only case that needs a new QR.
+                        if (reason === DisconnectReason.loggedOut) {
+                            console.warn(`[Engine] ${this.sessionId} was logged out by WhatsApp (401). A new QR scan is required.`);
+                            this.clearReconnect();
+                            this.status = 'ERROR';
+                            this.setLive({ status: 'DISCONNECTED', qr: null, pairingCode: null, lastError: '401' });
                             await this.cleanupData();
-                        if (onError)
-                            onError(reason || 'stopped');
+                            if (onError)
+                                onError(reason);
+                            return;
+                        }
+                        // 403 (account blocked) / 405 (connection refused): stop retrying, but KEEP the auth data so
+                        // "ربط الجهاز" reconnects without a QR and the next server start resumes the device.
+                        if (reason === DisconnectReason.forbidden || reason === 405) {
+                            console.warn(`[Engine] ${this.sessionId} was refused by WhatsApp (${reason}). Not retrying; auth data kept.`);
+                            this.clearReconnect();
+                            this.status = 'ERROR';
+                            this.setLive({ status: 'ERROR', qr: null, pairingCode: null, lastError: String(reason) });
+                            return;
+                        }
+                        // 440: another connection with the same login replaced this one. If that connection belongs to
+                        // another server instance that now owns the session, step aside; otherwise take it back.
+                        if (reason === DisconnectReason.connectionReplaced) {
+                            this.conflictCount++;
+                            console.warn(`[Engine] CONFLICT (440) for ${this.sessionId} (count ${this.conflictCount}).`);
+                            if (!(await this.ownsSession())) {
+                                await this.stopAsNonOwner('another server instance took over this session');
+                                return;
+                            }
+                            this.scheduleReconnect(Math.min(20000 * this.conflictCount, 120000), onQR, onConnected, onError);
+                            return;
+                        }
+                        // Anything else (timeouts, restart required, network drops): reconnect with backoff, forever
+                        const delay = Math.min(Math.pow(2, this.retryCount) * 1000, 30000);
+                        this.retryCount++;
+                        this.scheduleReconnect(delay, onQR, onConnected, onError);
                     }
+                }
+                catch (err) {
+                    console.error(`[Engine] connection.update handler failed for ${this.sessionId}:`, err);
                 }
             });
             // Handle Creds Update
@@ -486,8 +635,21 @@ export class WhatsAppEngine {
         }
         catch (error) {
             console.error('[Engine] Failed to start session:', error);
-            this.status = 'ERROR';
-            this.setLive({ status: 'ERROR', qr: null, pairingCode: null, lastError: error?.message || 'start failed' });
+            // Drop a half-created socket so the next attempt isn't blocked by the "already active" guard
+            if (this.sock) {
+                this.generation++;
+                const half = this.sock;
+                this.sock = null;
+                try {
+                    await half.end(undefined);
+                }
+                catch { /* ignore */ }
+            }
+            // During an automatic reconnect the caller retries; don't flash ERROR to the dashboard/webhooks
+            if (!isReconnect) {
+                this.status = 'ERROR';
+                this.setLive({ status: 'ERROR', qr: null, pairingCode: null, lastError: error?.message || 'start failed' });
+            }
             throw error;
         }
     }
@@ -1200,6 +1362,8 @@ export class WhatsAppEngine {
         return { ...stored, ...(caption ? { caption } : {}) };
     }
     async logout() {
+        this.clearReconnect();
+        this.stopLease();
         try {
             console.log('[Engine] Logging out...');
             if (this.sock) {
@@ -1225,6 +1389,9 @@ export class WhatsAppEngine {
      */
     async shutdown() {
         this.isShuttingDown = true;
+        this.clearReconnect();
+        this.stopLease();
+        await this.releaseLease();
         try {
             if (this.sock) {
                 console.log(`[Engine] Closing socket for ${this.sessionId} (shutdown)...`);

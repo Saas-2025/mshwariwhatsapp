@@ -3,6 +3,7 @@ import mongoose, { Document, Schema } from 'mongoose';
 export interface ISession extends Document {
   id: string; // The session ID string (e.g. sess_123)
   instanceId?: string; // Unique ID for the current running instance
+  ownerHeartbeatAt?: Date; // Last time the owning instance confirmed it is alive (session lease)
   name: string;
   userId: string;
   status: 'IDLE' | 'QR' | 'CONNECTED' | 'DISCONNECTED' | 'TERMINATED';
@@ -31,6 +32,7 @@ const WebhookSchema = new Schema({
 const SessionSchema = new Schema<ISession>({
   id: { type: String, required: true, unique: true },
   instanceId: { type: String },
+  ownerHeartbeatAt: { type: Date },
   name: { type: String, required: true },
   userId: { type: String, required: true },
   webhookUrl: { type: String }, // Legacy

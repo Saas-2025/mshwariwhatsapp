@@ -6,6 +6,7 @@ const WebhookSchema = new Schema({
 const SessionSchema = new Schema({
     id: { type: String, required: true, unique: true },
     instanceId: { type: String },
+    ownerHeartbeatAt: { type: Date },
     name: { type: String, required: true },
     userId: { type: String, required: true },
     webhookUrl: { type: String }, // Legacy

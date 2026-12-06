@@ -21,7 +21,13 @@ export class SessionService {
         this.io?.to(`user:${userId}`).emit('sessions-updated');
     }
     static register(active) {
-        wireIntegrationEvents(active);
+        wireIntegrationEvents(active); // resets the engine's listeners, so add ours after it
+        // Refresh open dashboards on every connection-state change (reconnecting / connected / ...),
+        // so a device that reconnected on its own doesn't keep showing "ربط الجهاز" until a reload.
+        active.engine.events.on('state', () => {
+            this.io?.to(`user:${active.userId}`).emit('sessions-updated');
+            this.io?.to('admins').emit('sessions-updated');
+        });
         this.sessions.set(active.id, active);
     }
     /**
