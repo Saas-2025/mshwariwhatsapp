@@ -2,7 +2,7 @@
  * WhatsApp Engine (SaaS Core)
  * This engine is designed to work in a Node.js environment with Baileys and File Storage.
  */
-import { makeWASocket, DisconnectReason, BufferJSON, fetchLatestBaileysVersion, downloadMediaMessage } from '@whiskeysockets/baileys';
+import { makeWASocket, DisconnectReason, BufferJSON, fetchLatestWaWebVersion, DEFAULT_CONNECTION_CONFIG, downloadMediaMessage } from '@whiskeysockets/baileys';
 import P from 'pino';
 import fs from 'fs/promises';
 import path from 'path';
@@ -37,6 +37,31 @@ const humanDelay = (ms) => new Promise(r => setTimeout(r, Math.max(0, ms * DELAY
 // so two instances on the same MongoDB never keep kicking each other off WhatsApp (440).
 const LEASE_INTERVAL_MS = Number(process.env.SESSION_LEASE_INTERVAL_MS) || 60000;
 const LEASE_STALE_MS = LEASE_INTERVAL_MS * 3;
+const WA_VERSION_TTL_MS = 60 * 60000;
+let waVersionCache = null;
+let waVersionInFlight = null;
+async function resolveWaVersion() {
+    if (waVersionCache && Date.now() - waVersionCache.at < WA_VERSION_TTL_MS)
+        return waVersionCache.version;
+    if (!waVersionInFlight) {
+        waVersionInFlight = (async () => {
+            const latest = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(10000) });
+            if (latest.isLatest && !latest.error) {
+                waVersionCache = { version: latest.version, at: Date.now() };
+                console.log(`[Engine] Using live WhatsApp Web version ${latest.version.join('.')}`);
+                return waVersionCache.version;
+            }
+            const fallback = (waVersionCache?.version || DEFAULT_CONNECTION_CONFIG.version);
+            console.warn(`[Engine] Could not fetch the live WhatsApp Web version (${latest.error?.message || 'unknown'}); using ${fallback.join('.')}`);
+            return fallback;
+        })().finally(() => { waVersionInFlight = null; });
+    }
+    return waVersionInFlight;
+}
+/** WhatsApp refused our version (405): look it up again on the next connection attempt. */
+function invalidateWaVersion() {
+    waVersionCache = null;
+}
 export class WhatsAppEngine {
     userId;
     sessionId;
@@ -48,6 +73,7 @@ export class WhatsAppEngine {
     sock = null;
     retryCount = 0;
     conflictCount = 0;
+    refusedCount = 0; // consecutive 405 refusals
     decryptionErrorCount = 0;
     decryptionErrorTimer = null;
     connectionStabilityTimeout = null;
@@ -273,16 +299,7 @@ export class WhatsAppEngine {
         this.setLive({ status: 'CONNECTING', lastError: null });
         console.log(`[Engine] Starting Baileys socket for session ${this.sessionId} (Mongo Auth)...`);
         try {
-            // Fetch latest version with a hardcoded fallback to avoid 405 errors
-            let version = [2, 3000, 1017531287];
-            try {
-                const latest = await fetchLatestBaileysVersion();
-                version = latest.version;
-                console.log(`[Engine] Using fetched version ${version.join('.')} for ${this.sessionId}`);
-            }
-            catch (e) {
-                console.warn(`[Engine] Failed to fetch latest version, using fallback ${version.join('.')}`);
-            }
+            const version = await resolveWaVersion();
             // Use MongoDB Auth Adapter
             const { state, saveCreds, flush } = await useMongoDBAuthState(this.sessionId);
             this.flushAuth = flush;
@@ -306,6 +323,9 @@ export class WhatsAppEngine {
                 shouldSyncHistoryMessage: () => false,
                 msgRetryCounterCache,
                 getMessage: async (key) => {
+                    // Only re-send messages this device sent (Baileys 7.0.2 retry-receipt hardening)
+                    if (key.fromMe === false)
+                        return undefined;
                     const jid = key.remoteJid;
                     console.log(`[Engine] [v19] Received RETRY request from ${jid}. ID: ${key.id}`);
                     // 1. Check memory cache first
@@ -414,6 +434,7 @@ export class WhatsAppEngine {
                         this.connectionStabilityTimeout = setTimeout(() => {
                             this.retryCount = 0;
                             this.conflictCount = 0;
+                            this.refusedCount = 0;
                             console.log(`[Engine] Session ${this.sessionId} connection stabilized. Retry counters reset.`);
                         }, 15000);
                         onConnected();
@@ -443,13 +464,41 @@ export class WhatsAppEngine {
                                 onError(reason);
                             return;
                         }
-                        // 403 (account blocked) / 405 (connection refused): stop retrying, but KEEP the auth data so
-                        // "ربط الجهاز" reconnects without a QR and the next server start resumes the device.
-                        if (reason === DisconnectReason.forbidden || reason === 405) {
-                            console.warn(`[Engine] ${this.sessionId} was refused by WhatsApp (${reason}). Not retrying; auth data kept.`);
+                        // A device that finished linking has creds.me; a new device waiting for its first scan has not
+                        const linked = !!state.creds?.me?.id;
+                        // 403: the account is banned/blocked. Stop, but KEEP the auth data.
+                        if (reason === DisconnectReason.forbidden) {
+                            console.warn(`[Engine] ${this.sessionId} was refused by WhatsApp (403). Not retrying; auth data kept.`);
                             this.clearReconnect();
                             this.status = 'ERROR';
-                            this.setLive({ status: 'ERROR', qr: null, pairingCode: null, lastError: String(reason) });
+                            this.setLive({ status: 'ERROR', qr: null, pairingCode: null, lastError: '403' });
+                            return;
+                        }
+                        // 405: WhatsApp refused the connection, almost always because the announced WhatsApp Web version
+                        // is outdated. Look the version up again and retry. Never wipe auth data for this.
+                        if (reason === 405) {
+                            invalidateWaVersion();
+                            this.refusedCount++;
+                            if (!linked && this.refusedCount > 3) {
+                                console.warn(`[Engine] ${this.sessionId}: WhatsApp keeps refusing a new link (405).`);
+                                this.clearReconnect();
+                                this.refusedCount = 0;
+                                this.status = 'ERROR';
+                                this.setLive({ status: 'ERROR', qr: null, pairingCode: null, lastError: '405' });
+                                return;
+                            }
+                            const delay = linked ? Math.min(30000 * this.refusedCount, 300000) : 3000;
+                            console.warn(`[Engine] ${this.sessionId} refused by WhatsApp (405, attempt ${this.refusedCount}); retrying with a fresh WhatsApp Web version.`);
+                            this.scheduleReconnect(delay, onQR, onConnected, onError);
+                            return;
+                        }
+                        // New device: the QR codes expired without a scan. Stop instead of generating QR codes forever;
+                        // the user presses "ربط الجهاز" again when ready.
+                        if (!linked && reason === DisconnectReason.timedOut) {
+                            console.log(`[Engine] QR for ${this.sessionId} expired without a scan.`);
+                            this.clearReconnect();
+                            this.status = 'IDLE';
+                            this.setLive({ status: 'IDLE', qr: null, pairingCode: null, lastError: 'QR_EXPIRED' });
                             return;
                         }
                         // 440: another connection with the same login replaced this one. If that connection belongs to

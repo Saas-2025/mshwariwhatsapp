@@ -2304,6 +2304,10 @@ io.on('connection', (socket) => {
             id: s.id,
             name: s.name,
             status: s.engine.currentStatus,
+            // Current QR (refreshed every ~20s while linking), so any open page can show it even if it
+            // missed the 'session-qr' event; lastError explains an IDLE/ERROR state (QR_EXPIRED, 405, ...)
+            qr: s.engine.currentStatus === 'QR' ? s.engine.liveState.qr : null,
+            lastError: s.engine.liveState.lastError,
             userId: s.userId,
             ownerName: isAdmin ? (ownerMap[s.userId] || '—') : undefined,
             webhookUrl: s.webhookUrl,

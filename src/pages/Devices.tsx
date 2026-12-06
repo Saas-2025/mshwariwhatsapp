@@ -7,7 +7,7 @@ interface Session {
     id: string;
     name: string;
     status: 'IDLE' | 'CONNECTING' | 'QR' | 'CONNECTED' | 'ERROR' | 'connecting' | 'disconnected';
-    qr?: string;
+    qr?: string | null;
     phoneNumber?: string;
     ownerName?: string;
     autoReplyEnabled?: boolean;
@@ -31,7 +31,8 @@ const Devices: React.FC<DevicesProps> = ({ socket }) => {
         socket.emit('list-sessions');
 
         const handleList = (list: any[]) => {
-            setSessions(prev => list.map(s => ({ ...s, qr: prev.find(p => p.id === s.id)?.qr })));
+            // The server sends the current QR with the list; keep the last one only if it sent none
+            setSessions(prev => list.map(s => ({ ...s, qr: s.qr !== undefined ? s.qr : prev.find(p => p.id === s.id)?.qr })));
         };
         const handleUpdate = () => socket.emit('list-sessions');
         const handleStatus = ({ sessionId, status }: any) => setSessions(prev => prev.map(s => s.id === sessionId ? { ...s, status } : s));

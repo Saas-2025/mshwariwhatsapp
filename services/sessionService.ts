@@ -200,29 +200,37 @@ export class SessionService {
             return { ok: false, error: 'Session not found' };
         }
         const ioRef = io || this.io;
-        const notifyRoom = () => ioRef?.to(`user:${userId}`).emit('sessions-updated');
+        const ownerId = session.userId;
+        const notifyRoom = () => ioRef?.to(`user:${ownerId}`).to('admins').emit('sessions-updated');
+        // Send to every open dashboard of the owner (and admins), not only the socket that pressed
+        // "ربط الجهاز": that socket may have reconnected or been closed since, and the QR is refreshed
+        // every ~20s for the whole linking window. Statuses use the engine's names (QR, CONNECTED, ...).
+        const emitToViewers = (event: string, payload: any) => {
+            if (ioRef) ioRef.to(`user:${ownerId}`).to('admins').emit(event, payload);
+            else socket?.emit(event, payload);
+        };
 
         try {
-            socket?.emit('session-status', { sessionId, status: 'connecting' });
+            emitToViewers('session-status', { sessionId, status: 'CONNECTING' });
 
             await session.engine.startSession(
                 (qrCodeDataUrl) => {
-                    socket?.emit('session-qr', { sessionId, qr: qrCodeDataUrl });
-                    socket?.emit('session-status', { sessionId, status: 'qr' });
+                    emitToViewers('session-qr', { sessionId, qr: qrCodeDataUrl });
+                    emitToViewers('session-status', { sessionId, status: 'QR' });
 
                     this.updateSessionStatusInStorage(sessionId, 'QR');
                     notifyRoom();
                 },
                 () => {
                     console.log(`Session ${sessionId} connected!`);
-                    socket?.emit('session-status', { sessionId, status: 'connected' });
+                    emitToViewers('session-status', { sessionId, status: 'CONNECTED' });
 
                     this.updateSessionStatusInStorage(sessionId, 'CONNECTED');
                     notifyRoom();
                 },
                 (reason) => {
                     console.error(`Session ${sessionId} connection error:`, reason);
-                    socket?.emit('session-status', { sessionId, status: 'ERROR' });
+                    emitToViewers('session-status', { sessionId, status: 'ERROR' });
                     this.updateSessionStatusInStorage(sessionId, 'DISCONNECTED');
                     notifyRoom();
                 },
@@ -231,7 +239,7 @@ export class SessionService {
             return { ok: true };
         } catch (error: any) {
             console.error('Session start error:', error);
-            socket?.emit('session-status', { sessionId, status: 'error' });
+            emitToViewers('session-status', { sessionId, status: 'ERROR' });
             return { ok: false, error: error?.message || 'start failed' };
         }
     }
@@ -240,10 +248,10 @@ export class SessionService {
         const session = this.sessions.get(sessionId);
         if (session && (session.userId === userId || isAdmin)) {
             await session.engine.logout();
-            socket?.emit('session-status', { sessionId, status: 'disconnected' });
+            socket?.emit('session-status', { sessionId, status: 'IDLE' });
 
             this.updateSessionStatusInStorage(sessionId, 'DISCONNECTED');
-            (io || this.io)?.to(`user:${userId}`).emit('sessions-updated');
+            (io || this.io)?.to(`user:${session.userId}`).to('admins').emit('sessions-updated');
             return true;
         }
         return false;
